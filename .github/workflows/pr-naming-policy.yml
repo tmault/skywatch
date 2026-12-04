@@ -1,0 +1,37 @@
+name: PR naming policy
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  naming:
+    name: PR naming policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check branch and PR title
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        shell: python
+        run: |
+          import os
+          import re
+          import sys
+
+          types = r"feat|bug|docs|refactor|chore|test|ci"
+          branch = re.fullmatch(rf"({types})/[a-z0-9]+(?:-[a-z0-9]+)*", os.environ["HEAD_REF"])
+          title = re.fullmatch(rf"({types}): \S[^\r\n]*", os.environ["PR_TITLE"])
+          errors = []
+          if not branch:
+              errors.append("Branch must use type/lowercase-kebab-case, for example feat/add-search.")
+          if not title:
+              errors.append("PR title must use type: description, for example feat: add search.")
+          if branch and title and branch[1] != title[1]:
+              errors.append("Branch and PR title must use the same type prefix.")
+          for error in errors:
+              print(f"::error::{error}")
+          sys.exit(bool(errors))
