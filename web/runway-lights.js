@@ -85,6 +85,7 @@ export function addRunwayLights(parent, opts) {
   // Everything lives in one group so callers can tag or hide it as a unit.
   const group = new THREE.Group();
   group.name = 'runway-lights';
+  group.userData.keepSeparate = true; // lamps are switched per colour
   parent.add(group);
   parent = group;
 

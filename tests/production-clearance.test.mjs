@@ -4,6 +4,7 @@ import {readFileSync,mkdtempSync,rmSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import {productionScene,pavementTriangles,onPavement,jumboContacts} from '../docs/evidence/rounded-taxiways/production-scene.js';
 const scene=productionScene(readFileSync(new URL('../web/main.js',import.meta.url),'utf8'));
 const satelliteScene=productionScene(readFileSync(new URL('../web/main.js',import.meta.url),'utf8'),true);
@@ -14,7 +15,9 @@ try {
   const path=join(dir,'traces.json');
   execFileSync('cargo',['test','--manifest-path',new URL('../server/Cargo.toml',import.meta.url).pathname,'production_ground_trajectories'],{env:{...process.env,SKYWATCH_PRODUCTION_EVIDENCE:path},stdio:'pipe'});
   traces=JSON.parse(readFileSync(path));
-  assert.deepEqual(traces,JSON.parse(readFileSync(new URL('../docs/evidence/rounded-taxiways/production-trajectories.json',import.meta.url))), 'refresh committed evidence from current server');
+  const committed=JSON.parse(readFileSync(new URL('../docs/evidence/rounded-taxiways/production-trajectories.json',import.meta.url)));
+  // Not assert.deepEqual: its diff of two traces this size exhausts memory.
+  assert.ok(isDeepStrictEqual(traces,committed), 'refresh committed evidence from current server');
 } finally { rmSync(dir,{recursive:true,force:true}); }
 
 test('all rotated 747 tyre contact patches stay on actual production pavement, both edges',()=>{
@@ -34,7 +37,9 @@ test('driven production routes coincide with painted curves including reversals 
     if(Math.abs(width-.7)>.001) return;
     const points=[];
     for(let i=0;i<p.count;i+=2) points.push([(p.getX(i)+p.getX(i+1))/2,(p.getZ(i)+p.getZ(i+1))/2]);
-    paint.push(...points.slice(1).map((b,i)=>[points[i],b]));
+    // One quad (six indices) per painted segment; separate runs are never joined.
+    const index=m.geometry.index;
+    for(let i=0;i<index.count;i+=6) {const k=Math.min(...[0,1,2,3,4,5].map(j=>index.getX(i+j)))/2;paint.push([points[k],points[k+1]]);}
   };
   scene.traverse(collect);satelliteScene.traverse(collect);
   const distance=(p,a,b)=>{const dx=b[0]-a[0],dz=b[1]-a[1],t=Math.max(0,Math.min(1,((p[0]-a[0])*dx+(p[1]-a[1])*dz)/(dx*dx+dz*dz||1)));return Math.hypot(p[0]-a[0]-t*dx,p[1]-a[1]-t*dz);};

@@ -519,6 +519,7 @@ export function makeSwissFlag(size = 6, poleHeight = 14) {
   }));
   cloth.position.set(0.2, poleHeight - size / 2 - 0.2, 0);
   cloth.castShadow = true;
+  cloth.userData.dynamic = true; // waves every frame
   group.add(cloth);
   flags.push({ cloth, base: Float32Array.from(geo.attributes.position.array), size, phase: flags.length * 1.7 });
   return group;

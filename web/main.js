@@ -23,13 +23,16 @@ import { liveryFor } from './livery.js';
 import { createLocalFlair } from './local-flair.js';
 import { createAlertManager, classifyAircraftUrgency, isPassiveHold } from './alerts.js';
 import { isReaper, reaperLabelStatus } from './reaper.js';
-import { productionRoute, routeRibbon, dedupePolylines } from './ground-route.js';
+import { productionRoute, routeRibbons, dedupePolylines } from './ground-route.js';
+import { batchStatic } from './batch.js';
+import { createAirframe } from './airframe.js';
+import { cacheStaticShadows } from './shadow-cache.js';
 import { createThemeState } from './theme-state.js';
 import { createEnvironment } from './environment.js';
 import { setupThemePicker } from './theme-picker.js';
 import {
   SNAPSHOT_STALE_AFTER, clampFrameDt, createMotionTracker, trackSnapshot, stepRoll,
-  followPose, groundContactWeight, shouldReleaseFollow,
+  followPose, groundContactWeight, shouldReleaseFollow, lowestPoint,
 } from './motion.js';
 
 const TARMAC_TOP_Y = 3.2; // elevated runway/apron deck height (well above sand y=2.0)
@@ -104,9 +107,14 @@ sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.45;
 sun.shadow.radius = 3;
 scene.add(sun);
+const staticShadows = cacheStaticShadows(renderer, sun);
+window.addEventListener('skywatch-theme-change', staticShadows.invalidate);
 const rim = new THREE.DirectionalLight(0x9cc8f0, 0.4);
 rim.position.set(-260, 180, -240);
 scene.add(rim);
+
+// Flat transparent overlays below set `forceSinglePass`. Otherwise three.js draws
+// each double-sided one twice and rebuilds its shader key on both passes, per frame.
 
 // Public boot configuration contains only the validated theme name. Older
 // servers without this endpoint continue with Alpine and a local override.
@@ -241,17 +249,13 @@ function addRoundedGroundRoutes(island, specs, pavement, paint) {
     byWidth.get(r.width).push(r.points);
   }
   for (const [width, group] of byWidth.entries()) {
-    for (const run of dedupePolylines(group)) {
-      const slab = routeRibbon(THREE, run, width, TARMAC_TOP_Y + 0.015, pavementMat);
-      slab.renderOrder = 1;
-      island.add(slab);
-    }
+    const slabs = routeRibbons(THREE, dedupePolylines(group), width, TARMAC_TOP_Y + 0.015, pavementMat);
+    slabs.renderOrder = 1;
+    island.add(slabs);
   }
-  for (const run of dedupePolylines(polylines.map((r) => r.points))) {
-    const line = routeRibbon(THREE, run, 0.7, TARMAC_TOP_Y + 0.09, paint);
-    line.renderOrder = 3;
-    island.add(line);
-  }
+  const lines = routeRibbons(THREE, dedupePolylines(polylines.map((r) => r.points)), 0.7, TARMAC_TOP_Y + 0.09, paint);
+  lines.renderOrder = 3;
+  island.add(lines);
 }
 
 function buildReaperRamp(island, { pad, slots, hold, hangars }) {
@@ -297,6 +301,16 @@ function buildReaperRamp(island, { pad, slots, hold, hangars }) {
     h.rotation.y = rot;
     island.add(h);
   }
+}
+
+// Buildings, decks and markings never move once placed: draw them in a few batches
+// and keep their shadows. `separate` materials are recoloured at runtime.
+function finishIsland(island, separate) {
+  enableShadows(island);
+  batchStatic(island, separate);
+  island.userData.staticShadow = true;
+  scene.add(island);
+  staticShadows.invalidate();
 }
 
 function buildHomeAirport(ap) {
@@ -368,12 +382,14 @@ function buildHomeAirport(ap) {
 
   const radar = new THREE.Mesh(new THREE.BoxGeometry(8.5, 0.6, 1), towerMat);
   radar.position.set(towerSpot.x, 49.5, towerSpot.z);
+  radar.userData.dynamic = true;
   island.add(radar);
   radars.push(radar);
 
   const beaconMat = new THREE.MeshBasicMaterial({ color: 0x4dff9e });
   const beacon = new THREE.Mesh(new THREE.SphereGeometry(1.4, 10, 10), beaconMat);
   beacon.position.set(towerSpot.x, 51.5, towerSpot.z);
+  beacon.userData.dynamic = true;
   island.add(beacon);
 
   // --- Runway 36/18 + Parallel Taxiway Alpha + South Departure Holding Bay ---
@@ -549,8 +565,7 @@ function buildHomeAirport(ap) {
   label.position.set(towerSpot.x, 63, towerSpot.z);
   island.add(label);
 
-  enableShadows(island);
-  scene.add(island);
+  finishIsland(island);
   return {
     id: ap.id,
     name: ap.name,
@@ -618,6 +633,7 @@ function buildSatelliteAirport(ap, idx) {
   });
   const beacon = new THREE.Mesh(new THREE.SphereGeometry(1.4, 10, 10), beaconMat);
   beacon.position.set(-36, 25.5, 0);
+  beacon.userData.dynamic = true;
   island.add(beacon);
 
   // Raised foundation slab for runway + apron (top at 3.0).
@@ -723,8 +739,7 @@ function buildSatelliteAirport(ap, idx) {
   }
 
   island.position.set(cx, 0, cz);
-  enableShadows(island);
-  scene.add(island);
+  finishIsland(island, [glassMat]);
   const satRunwayEvents = createRunwayEvents(scene, {
     x: cx + 4, zMin: cz - 36.5, zMax: cz + 36.5, halfWidth: 8.1, deckY: TARMAC_TOP_Y,
     glideFrom: [cz + 192], touchdownZ: cz + 22,
@@ -844,7 +859,7 @@ function buildSectorGroup(s) {
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(s.radius - 1.5, s.radius, 56),
     new THREE.MeshBasicMaterial({
-      color, transparent: true, opacity: isProject ? 0.55 : 0.35, side: THREE.DoubleSide,
+      color, transparent: true, opacity: isProject ? 0.55 : 0.35, side: THREE.DoubleSide, forceSinglePass: true,
     }),
   );
   ring.rotation.x = -Math.PI / 2;
@@ -856,7 +871,7 @@ function buildSectorGroup(s) {
     const inner = new THREE.Mesh(
       new THREE.RingGeometry(s.radius - 5.5, s.radius - 4.4, 56),
       new THREE.MeshBasicMaterial({
-        color, transparent: true, opacity: 0.32, side: THREE.DoubleSide,
+        color, transparent: true, opacity: 0.32, side: THREE.DoubleSide, forceSinglePass: true,
       }),
     );
     inner.rotation.x = -Math.PI / 2;
@@ -867,7 +882,7 @@ function buildSectorGroup(s) {
   const fill = new THREE.Mesh(
     new THREE.CircleGeometry(s.radius, 56),
     new THREE.MeshBasicMaterial({
-      color, transparent: true, opacity: isProject ? 0.08 : 0.05, side: THREE.DoubleSide,
+      color, transparent: true, opacity: isProject ? 0.08 : 0.05, side: THREE.DoubleSide, forceSinglePass: true,
     }),
   );
   fill.rotation.x = -Math.PI / 2;
@@ -1080,7 +1095,7 @@ function makeHoldRing(scale) {
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(14 / scale, 17 / scale, 32),
     new THREE.MeshBasicMaterial({
-      color: 0xffb020, transparent: true, opacity: 0.8, side: THREE.DoubleSide,
+      color: 0xffb020, transparent: true, opacity: 0.8, side: THREE.DoubleSide, forceSinglePass: true,
     }),
   );
   ring.rotation.x = -Math.PI / 2;
@@ -1092,7 +1107,7 @@ function makeHoverRing(scale) {
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(16 / scale, 21 / scale, 36),
     new THREE.MeshBasicMaterial({
-      color: 0x5cf2ff, transparent: true, opacity: 0.92, side: THREE.DoubleSide, depthTest: false,
+      color: 0x5cf2ff, transparent: true, opacity: 0.92, side: THREE.DoubleSide, forceSinglePass: true, depthTest: false,
     }),
   );
   ring.rotation.x = -Math.PI / 2;
@@ -1174,7 +1189,7 @@ class ContrailRibbon {
       transparent: true,
       opacity,
       depthWrite: false,
-      side: THREE.DoubleSide,
+      side: THREE.DoubleSide, forceSinglePass: true,
     });
 
     this.mesh = new THREE.Mesh(geo, mat);
@@ -1197,7 +1212,6 @@ class ContrailRibbon {
         this.points.pop();
       }
     } else {
-      group.updateMatrixWorld();
       _trailWorldPt.copy(this.localOffset).applyMatrix4(group.matrixWorld);
 
       if (this.points.length > 0 && this.points[0].distanceToSquared(_trailWorldPt) > 25000) {
@@ -1587,15 +1601,16 @@ function ensureMesh(a) {
   let entry = meshes.get(a.id);
   if (entry) return entry;
 
-  let built;
+  let airframe;
   const flagship = isFlagshipAgent(a);
+  if (a.kind === 'tanker') airframe = makeTankerMesh;
+  else if (a.kind === 'fighter') airframe = makeFighterMesh;
+  else if (a.kind === 'drone') airframe = makeDroneMesh;
+  else if (flagship) airframe = makeJumboMesh;
+  else if (a.model_class === 'frontier') airframe = makeJetMesh;
+  else airframe = makeAgentMesh;
   // Each airframe is painted in its model provider's livery.
-  if (a.kind === 'tanker') built = makeTankerMesh(a.model);
-  else if (a.kind === 'fighter') built = makeFighterMesh(a.model);
-  else if (a.kind === 'drone') built = makeDroneMesh(a.model);
-  else if (flagship) built = makeJumboMesh(a.model);
-  else if (a.model_class === 'frontier') built = makeJetMesh(a.model);
-  else built = makeAgentMesh(a.model);
+  const built = createAirframe(airframe, a.model);
   built.model = a.model ?? null;
   built.isFlagship = flagship;
 
@@ -1652,15 +1667,12 @@ function ensureMesh(a) {
   if (a.kind === 'agent' && a.model_class === 'local') {
     built.localFlair = createLocalFlair(scene, a);
   }
-  built.prop = built.group.getObjectByName('prop');
-  built.gear = built.group.getObjectByName('gear');
   if (built.gear) {
     // Spawn already in position so gear never cycles on initial load.
     built.gearProgress = gearTarget(a.state, a.position[2]);
     built.gear.userData.setProgress(built.gearProgress);
   }
 
-  enableShadows(built.group, { receive: false });
   scene.add(built.group);
   meshes.set(a.id, entry = built);
   return entry;
@@ -1701,7 +1713,7 @@ function disposeMesh(id) {
   scene.remove(entry.group);
   entry.group.traverse((o) => {
     // THREE.Sprite shares a singleton BufferGeometry across all sprites.
-    if (o.geometry && !o.isSprite) o.geometry.dispose();
+    if (o.geometry && !o.isSprite && !o.geometry.userData.shared) o.geometry.dispose();
     if (o.material && !entry.disposeMaterials.includes(o.material)) {
       if (o.material.map && !o.material.map.userData.shared) o.material.map.dispose();
       o.material.dispose();
@@ -2484,12 +2496,7 @@ function animate() {
     // Remove this adjustment before the next interpolation step to avoid drift.
     const contact = groundContactWeight(entry.state, alt);
     if (contact > 0) {
-      const sx = Math.sin(entry.pitch), cx = Math.cos(entry.pitch);
-      const sz = Math.sin(totalRoll), cz = Math.cos(totalRoll);
-      let bottom = Infinity;
-      for (const p of entry.contactPoints) {
-        bottom = Math.min(bottom, cx * (sz * p.x + cz * p.y) - sx * p.z);
-      }
+      const bottom = lowestPoint(entry, entry.pitch, totalRoll);
       entry.clearanceAdjustment = contact * (-bottom * entry.scale - entry.wheelDrop);
       entry.group.position.y += entry.clearanceAdjustment;
     }
@@ -2548,6 +2555,7 @@ function animate() {
     // Update contrail ribbons (emit only when airborne above ground).
     if (entry.contrails) {
       const emit = airborne && entry.group.position.y > 25;
+      if (emit) entry.group.updateWorldMatrix(false, false);
       for (const c of entry.contrails) {
         c.update(entry.group, dt, emit);
       }
@@ -2571,17 +2579,9 @@ function animate() {
       }
     }
 
-    if (entry.kind === 'fighter') {
-      const flying = entry.state !== 'parked' && entry.state !== 'landed';
-      entry.group.traverse((o) => {
-        if (o.name === 'afterburner') {
-          o.visible = flying;
-          if (flying) {
-            const flicker = 0.82 + 0.32 * Math.sin(now * 28);
-            o.scale.set(1, 1, flicker);
-          }
-        }
-      });
+    for (const flame of entry.afterburners) {
+      flame.visible = entry.state !== 'parked' && entry.state !== 'landed';
+      if (flame.visible) flame.scale.set(1, 1, 0.82 + 0.32 * Math.sin(now * 28));
     }
 
     if (entry.ring.visible) {

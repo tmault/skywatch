@@ -9,38 +9,38 @@
     {
       "name": "747 gate 0 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.6665002632141181,
+      "minimumTerminalPlanGap": 1.6861001777648994,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 0 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.5728120390210449,
-      "wingBridgeBroadPhaseCandidateFrames": 58
+      "minimumTerminalPlanGap": 0.5744745638545794,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 gate 1 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.6715738105773994,
+      "minimumTerminalPlanGap": 1.6666681098938056,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 1 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.5767750952385313,
-      "wingBridgeBroadPhaseCandidateFrames": 57
+      "minimumTerminalPlanGap": 0.5728475955118313,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 gate 2 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.6668054389953681,
+      "minimumTerminalPlanGap": 1.6671258735656806,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 2 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.5767568715929485,
-      "wingBridgeBroadPhaseCandidateFrames": 57
+      "minimumTerminalPlanGap": 0.5728419906630222,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 gate 3 arrival",
@@ -51,85 +51,85 @@
     {
       "name": "747 gate 3 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.5767647838543155,
-      "wingBridgeBroadPhaseCandidateFrames": 57
+      "minimumTerminalPlanGap": 0.5728447376803274,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 gate 4 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.6911126899719306,
+      "minimumTerminalPlanGap": 1.6665002632141181,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 4 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.576765083302945,
-      "wingBridgeBroadPhaseCandidateFrames": 57
+      "minimumTerminalPlanGap": 0.5728473507489582,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 gate 5 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.6798822212219306,
+      "minimumTerminalPlanGap": 1.6836816596984931,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 5 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.576765083302945,
-      "wingBridgeBroadPhaseCandidateFrames": 57
+      "minimumTerminalPlanGap": 0.5728473507489582,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 gate 6 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.6717263984680244,
+      "minimumTerminalPlanGap": 1.6730005073547431,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 6 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.5767647838543155,
-      "wingBridgeBroadPhaseCandidateFrames": 57
+      "minimumTerminalPlanGap": 0.572844618612919,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 gate 7 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.668110065460212,
+      "minimumTerminalPlanGap": 1.6689721870422431,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 7 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.5776392952014646,
-      "wingBridgeBroadPhaseCandidateFrames": 58
+      "minimumTerminalPlanGap": 0.5735494159458483,
+      "wingBridgeBroadPhaseCandidateFrames": 48
     },
     {
       "name": "747 gate 8 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.6668054389953681,
+      "minimumTerminalPlanGap": 1.6671411323547431,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 8 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.5767749456114757,
-      "wingBridgeBroadPhaseCandidateFrames": 57
+      "minimumTerminalPlanGap": 0.5728431816684747,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 gate 9 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 1.678638629913337,
+      "minimumTerminalPlanGap": 1.667286090850837,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 9 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 0.5728120390210449,
-      "wingBridgeBroadPhaseCandidateFrames": 57
+      "minimumTerminalPlanGap": 0.5744745638545794,
+      "wingBridgeBroadPhaseCandidateFrames": 47
     },
     {
       "name": "747 queue 10 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 18.6037306943672,
+      "minimumTerminalPlanGap": 18.464954416754836,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
@@ -141,109 +141,109 @@
     {
       "name": "747 queue 11 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 18.6037306943672,
+      "minimumTerminalPlanGap": 18.46497828114842,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 11 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 37.432400857738955,
+      "minimumTerminalPlanGap": 37.32501081596931,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 12 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 18.60799001064339,
+      "minimumTerminalPlanGap": 18.456188385974514,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 12 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 37.41839831540696,
+      "minimumTerminalPlanGap": 37.318002199985244,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 13 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 18.608435805976114,
+      "minimumTerminalPlanGap": 18.450699842860672,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 13 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 37.42047667196533,
+      "minimumTerminalPlanGap": 37.308025624093915,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 14 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 18.603730978996694,
+      "minimumTerminalPlanGap": 18.464947524898875,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 14 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 37.43240060434273,
+      "minimumTerminalPlanGap": 37.32501009011135,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 15 arrival",
       "satellite": false,
-      "minimumTerminalPlanGap": 18.60381337488886,
+      "minimumTerminalPlanGap": 18.452370304850803,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 queue 15 departure",
       "satellite": false,
-      "minimumTerminalPlanGap": 37.418405591738775,
+      "minimumTerminalPlanGap": 37.31800194818757,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 20 arrival",
       "satellite": true,
-      "minimumTerminalPlanGap": 4.232964496612546,
+      "minimumTerminalPlanGap": 4.216500263214108,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 20 departure",
       "satellite": true,
-      "minimumTerminalPlanGap": 3.118875487174712,
+      "minimumTerminalPlanGap": 3.1231108463430033,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 21 arrival",
       "satellite": true,
-      "minimumTerminalPlanGap": 4.218533496856686,
+      "minimumTerminalPlanGap": 4.216500263214108,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 21 departure",
       "satellite": true,
-      "minimumTerminalPlanGap": 3.1188750977750175,
+      "minimumTerminalPlanGap": 3.1231142591422554,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 22 arrival",
       "satellite": true,
-      "minimumTerminalPlanGap": 4.231457691192624,
+      "minimumTerminalPlanGap": 4.217713336944577,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 22 departure",
       "satellite": true,
-      "minimumTerminalPlanGap": 3.118874030574247,
+      "minimumTerminalPlanGap": 3.1231129393435495,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 23 arrival",
       "satellite": true,
-      "minimumTerminalPlanGap": 4.216500263214108,
+      "minimumTerminalPlanGap": 4.226899127960202,
       "wingBridgeBroadPhaseCandidateFrames": 0
     },
     {
       "name": "747 gate 23 departure",
       "satellite": true,
-      "minimumTerminalPlanGap": 3.1246508574368406,
+      "minimumTerminalPlanGap": 3.126590218098926,
       "wingBridgeBroadPhaseCandidateFrames": 0
     }
   ],

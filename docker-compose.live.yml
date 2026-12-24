@@ -5,14 +5,14 @@
 # What this provides (and what it cannot), plainly:
 #  * T3 state: ~/.t3/userdata is bind-mounted READ-ONLY; the server opens
 #    statev2.sqlite read-only with its bundled SQLite for local threads.
-#  * Linked devices: the bundled Python MCP bridge calls T3's MCP endpoint with
+#  * Linked devices: the server calls T3's MCP endpoint with
 #    the paired Skywatch credential (scripts/pair_t3.py), mounted as a Compose
 #    secret. T3 listens on host loopback only (127.0.0.1:3773), so the container
 #    shares the host network namespace to reach it.
 #  * NOT available: the `t3` CLI is an Electron AppImage wrapper on the host and
 #    is not in the image. Features that shell out to it do not work: the
 #    linked-device reachability probe and relaying radio messages to LOCAL
-#    threads. Messages to threads on linked devices go through the bridge.
+#    threads. Messages to threads on linked devices go through MCP.
 #
 # Host networking means SKYWATCH_PORT is the real host port and the
 # (unauthenticated) server listens on all host interfaces; restrict with a

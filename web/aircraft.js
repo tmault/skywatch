@@ -509,6 +509,38 @@ function wheel(kit, x, y, z, r, w) {
   return g;
 }
 
+const UP = new THREE.Vector3(0, 1, 0);
+
+/**
+ * Give `gear` a `setProgress` that poses `rig`. Batched airframes also pass a
+ * `deployed` bake that stands in for the hinged `travel` parts once gear locks down.
+ */
+export function bindGear(gear, rig, { travel, deployed } = {}) {
+  gear.userData.rig = rig;
+  gear.userData.setProgress = (t) => {
+    const down = THREE.MathUtils.clamp(t, 0, 1);
+    gear.visible = down > 0.005;
+    if (deployed) {
+      deployed.visible = down === 1;
+      // Detached rather than hidden: hidden parts still cost matrix updates.
+      if (down === 1 || !gear.visible) gear.remove(travel);
+      else gear.add(travel);
+      if (!travel.parent) return;
+    }
+    for (const { hinge, stow } of rig.joints) hinge.quaternion.identity().slerp(stow, 1 - down);
+    // Doors stay open while the legs travel and close over the end of the cycle.
+    const closing = 1 - THREE.MathUtils.smoothstep(down, 0, 0.35);
+    for (const { hinge, stow } of rig.doors) hinge.quaternion.identity().slerp(stow, closing);
+    for (const { mesh, anchor, foot, hinge, length } of rig.braces) {
+      const end = foot.clone().sub(hinge.position).applyQuaternion(hinge.quaternion).add(hinge.position);
+      const span = end.clone().sub(anchor);
+      mesh.position.copy(anchor).add(end).multiplyScalar(0.5);
+      mesh.scale.y = span.length() / length;
+      mesh.quaternion.setFromUnitVectors(UP, span.normalize());
+    }
+  };
+}
+
 // Retractable gear rig. Parts are authored in gear coordinates in their
 // deployed pose, then hung from hinge groups without moving, so progress 1 is
 // exactly the authored geometry. Each hinge swings to its `stow` rotation as
@@ -519,7 +551,6 @@ function gearRig() {
   const joints = [];
   const braces = [];
   const doors = [];
-  const UP = new THREE.Vector3(0, 1, 0);
 
   // `parent` is `gear` or a top-level hinge (for a bogie on the end of a leg).
   function hang(pivot, parts, parent = gear) {
@@ -534,21 +565,7 @@ function gearRig() {
     return hinge;
   }
 
-  gear.userData.setProgress = (t) => {
-    const down = THREE.MathUtils.clamp(t, 0, 1);
-    for (const { hinge, stow } of joints) hinge.quaternion.identity().slerp(stow, 1 - down);
-    // Doors stay open while the legs travel and close over the end of the cycle.
-    const closing = 1 - THREE.MathUtils.smoothstep(down, 0, 0.35);
-    for (const { hinge, stow } of doors) hinge.quaternion.identity().slerp(stow, closing);
-    for (const { mesh, anchor, foot, hinge, length } of braces) {
-      const end = foot.clone().sub(hinge.position).applyQuaternion(hinge.quaternion).add(hinge.position);
-      const span = end.clone().sub(anchor);
-      mesh.position.copy(anchor).add(end).multiplyScalar(0.5);
-      mesh.scale.y = span.length() / length;
-      mesh.quaternion.setFromUnitVectors(UP, span.normalize());
-    }
-    gear.visible = down > 0.005;
-  };
+  bindGear(gear, { joints, braces, doors });
 
   return {
     gear,
@@ -692,12 +709,14 @@ function paintKit(model, airframe, layout) {
     white: new THREE.MeshBasicMaterial({ color: 0xffffff }),
     // Spinning propeller blur.
     propDisc: new THREE.MeshBasicMaterial({
-      color: 0x222831, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false,
+      color: 0x222831, transparent: true, opacity: 0.16, side: THREE.DoubleSide, forceSinglePass: true, depthWrite: false,
     }),
     // Status beacon on the spine: recoloured by flight state in main.js.
     beacon: new THREE.MeshBasicMaterial({ color: 0xffffff }),
   };
   kit.all = Object.values(kit).filter((m) => m instanceof THREE.Material);
+  // The same materials, in the same order, for another model's livery.
+  kit.repaint = (other) => paintKit(other, airframe, layout).all;
   return kit;
 }
 
@@ -752,7 +771,7 @@ function finish(group, scale, kit, extra = {}) {
 
   return {
     group, scale, contactPoints,
-    tintMaterials: [kit.beacon], disposeMaterials: kit.all,
+    tintMaterials: [kit.beacon], disposeMaterials: kit.all, repaint: kit.repaint,
     wheelDrop: -box.min.y * scale,
     airframeCenter: center,
     hitProxy,

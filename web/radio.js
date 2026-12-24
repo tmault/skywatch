@@ -32,6 +32,7 @@ let onApprove = null;
 let onClose = null;
 let onReject = null;
 let currentRequest = null;
+let drawnLog = null; // aircraft id and message count the log currently shows
 
 export function setupRadio({ send, approve, reject, close }) {
   onSend = send;
@@ -200,9 +201,14 @@ function renderConversation(aircraft) {
   if (conversationNote.textContent !== note) conversationNote.textContent = note;
 }
 
+// Runs for every 20 Hz snapshot, so skip the rebuild (and the reflow from
+// scrolling) unless there is something new. History only ever grows.
 function renderLog() {
-  logEl.replaceChildren();
   const entries = getHistory(selectedId);
+  const key = `${selectedId}:${entries.length}`;
+  if (key === drawnLog) return;
+  drawnLog = key;
+  logEl.replaceChildren();
   if (entries.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty';

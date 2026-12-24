@@ -26,4 +26,4 @@ jobs:
           workspaces: server
       - run: cargo test --locked
       - name: Compile Python helpers
-        run: python -m py_compile ../scripts/t3_bridge.py ../scripts/pair_t3.py
+        run: python -m py_compile ../scripts/pair_t3.py
