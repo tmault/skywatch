@@ -10,6 +10,8 @@ import * as THREE from './vendor/three.module.js';
 const STATIC_LAYER = 1;
 
 export function cacheStaticShadows(renderer, light) {
+  // Copying depth needs WebGL 2; without it three.js redraws every shadow as usual.
+  if (!renderer.capabilities.isWebGL2) return { invalidate() {} };
   const { shadowMap } = renderer;
   const drawAll = shadowMap.render;
   const gl = renderer.getContext();
