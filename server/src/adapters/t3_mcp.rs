@@ -195,9 +195,11 @@ impl Client {
             .ok_or_else(|| failed("T3 tool returned no content"))
     }
 
-    /// Every page of a cursor-paginated listing.
+    /// Every page of a cursor-paginated listing. A repeated cursor is an error, so
+    /// a faulty server cannot hold a poll open forever.
     async fn pages(&self, tool: &str, mut args: Value, rows: &str) -> Result<Vec<Value>> {
         let mut all = Vec::new();
+        let mut followed = Vec::new();
         loop {
             let mut page = self.call(tool, args.clone()).await?;
             if let Some(Value::Array(found)) = page.get_mut(rows).map(Value::take) {
@@ -205,7 +207,13 @@ impl Client {
             }
             match page.get("nextCursor") {
                 None | Some(Value::Null) => return Ok(all),
-                Some(cursor) => args["cursor"] = cursor.clone(),
+                Some(cursor) if followed.contains(cursor) => {
+                    return Err(failed("T3 repeated a pagination cursor"));
+                }
+                Some(cursor) => {
+                    args["cursor"] = cursor.clone();
+                    followed.push(cursor.clone());
+                }
             }
         }
     }
@@ -419,6 +427,7 @@ mod tests {
         session: u32,
         fail_tasks: bool,
         drop_send: bool,
+        stuck_cursor: bool,
     }
     type Shared = Arc<StdMutex<Fake>>;
 
@@ -444,6 +453,7 @@ mod tests {
             "t3_environment_links" => json!({"links": [
                 {"environmentId": "anon-env", "label": "Anon", "status": "reachable"},
                 {"environmentId": "anon-off", "label": "Asleep", "status": "offline"}]}),
+            "t3_project_list" if fake.stuck_cursor => json!({"projects": [], "nextCursor": "same"}),
             "t3_project_list" if args["cursor"].is_null() =>
                 json!({"projects": [{"id": "p1", "title": " Anon project "}], "nextCursor": "more"}),
             "t3_project_list" => json!({"projects": [{"id": "p2", "title": ""}], "nextCursor": null}),
@@ -508,6 +518,15 @@ mod tests {
         let peers = Link::default().poll(settings, true).await.unwrap();
         assert!(peers[0].online && peers[0].threads.is_some());
         assert!(peers[0].scheduled_tasks.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cursor_that_never_advances_ends_the_listing_as_incomplete() {
+        let (fake, settings) = fake_t3().await;
+        fake.lock().unwrap().stuck_cursor = true;
+        let peers = Link::default().poll(settings, true).await.unwrap();
+        assert_eq!(count(&fake, "t3_project_list"), 2);
+        assert!(peers[0].threads.is_some() && peers[0].scheduled_tasks.is_none());
     }
 
     #[tokio::test]
