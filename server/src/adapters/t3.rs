@@ -7,7 +7,7 @@
 //! sub-agents as delta-wing fighter jets on their parent's wing, and relays
 //! radio-panel messages back into the owning thread via `t3 thread send`.
 
-use super::remote;
+use super::{remote, t3_mcp, t3_store};
 
 use super::{fleet::*, scheduled};
 use crate::time::parse_rfc3339;
@@ -76,62 +76,25 @@ fn state_dir() -> Option<PathBuf> {
     Some(crate::platform::t3_home()?.join("userdata"))
 }
 
-/// Run a read-only query against T3's projection database and return the rows
-/// as a JSON array of objects (the shape `sqlite3 -json` produced). Uses the
-/// bundled SQLite so no `sqlite3` binary is needed on the host.
-pub(super) fn run_sqlite_json(sql: &str) -> Option<String> {
-    run_sqlite_json_at(&state_dir()?.join("statev2.sqlite"), sql)
-}
-
-fn run_sqlite_json_at(db_path: &std::path::Path, sql: &str) -> Option<String> {
-    use rusqlite::{types::ValueRef, Connection, OpenFlags};
-    let conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    conn.busy_timeout(Duration::from_secs(2)).ok()?;
-    let mut stmt = conn.prepare(sql).ok()?;
-    let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
-    let mut rows = stmt.query([]).ok()?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next().ok()? {
-        let mut object = serde_json::Map::new();
-        for (i, name) in names.iter().enumerate() {
-            let value = match row.get_ref(i).ok()? {
-                ValueRef::Null => serde_json::Value::Null,
-                ValueRef::Integer(n) => n.into(),
-                ValueRef::Real(f) => f.into(),
-                ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned().into(),
-                ValueRef::Blob(_) => serde_json::Value::Null,
-            };
-            object.insert(name.clone(), value);
-        }
-        out.push(serde_json::Value::Object(object));
-    }
-    serde_json::to_string(&out).ok()
-}
-
 /// Fast airport list from local SQLite (instant startup, before reachability probe).
 fn discover_airports_fast(home_name: &str, reachability: &HashMap<String, bool>) -> Vec<Airport> {
     let mut airports = vec![Airport::home("local", home_name)];
-    if let Some(raw) = run_sqlite_json(
+    let peers: Vec<EnvLinkEntry> = t3_store::query(
         "SELECT environment_id, label, last_error FROM peer_environment_links ORDER BY linked_at ASC;",
-    ) {
-        if let Ok(peers) = serde_json::from_str::<Vec<EnvLinkEntry>>(&raw) {
-            for (i, peer) in peers.into_iter().take(SATELLITE_SLOTS.len()).enumerate() {
-                let online = reachability
-                    .get(&peer.environment_id)
-                    .copied()
-                    .unwrap_or_else(|| peer.last_error.is_none());
-                airports.push(Airport::satellite(
-                    peer.environment_id,
-                    peer.label,
-                    SATELLITE_SLOTS[i],
-                    online,
-                ));
-            }
-        }
+        None,
+    )
+    .unwrap_or_default();
+    for (i, peer) in peers.into_iter().take(SATELLITE_SLOTS.len()).enumerate() {
+        let online = reachability
+            .get(&peer.environment_id)
+            .copied()
+            .unwrap_or_else(|| peer.last_error.is_none());
+        airports.push(Airport::satellite(
+            peer.environment_id,
+            peer.label,
+            SATELLITE_SLOTS[i],
+            online,
+        ));
     }
     airports
 }
@@ -169,18 +132,16 @@ fn poll_subagents(parent_thread_ids: &HashSet<String>, now: i64) -> Vec<ChildEnt
                FROM orchestration_v2_projection_subagents s \
                LEFT JOIN orchestration_v2_projection_threads t \
                    ON t.thread_id = s.child_thread_id AND t.deleted_at IS NULL \
+               WHERE s.thread_id IN (SELECT value FROM json_each(?1)) \
                ORDER BY s.updated_at DESC LIMIT 40;";
+    // Sorted so the same parents are recognised as the same query next poll.
+    let mut parents: Vec<_> = parent_thread_ids.iter().collect();
+    parents.sort_unstable();
+    let parents = serde_json::to_string(&parents).expect("strings serialize");
 
-    let Some(raw) = run_sqlite_json(sql) else {
-        return Vec::new();
-    };
-    let rows: Vec<ChildEntry> = match serde_json::from_str(&raw) {
-        Ok(r) => r,
-        Err(_) => return Vec::new(),
-    };
-
-    rows.into_iter()
-        .filter(|r| parent_thread_ids.contains(&r.thread_id))
+    t3_store::query::<ChildEntry>(sql, Some(&parents))
+        .unwrap_or_default()
+        .into_iter()
         .filter(|r| {
             let active = matches!(
                 r.status.as_str(),
@@ -285,16 +246,8 @@ fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
                  AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL \
                       OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent') \
                ORDER BY t.updated_at DESC LIMIT 60;";
-    if let Some(raw) = run_sqlite_json(active_sql) {
-        let parsed: Result<Vec<SessionEntry>, _> = if raw.trim().is_empty() {
-            Ok(Vec::new())
-        } else {
-            serde_json::from_str(&raw)
-        };
-        if let Ok(entries) = parsed {
-            let done_or_archived = poll_done_or_archived_ids().unwrap_or_default();
-            return Some((entries, done_or_archived));
-        }
+    if let Some(entries) = t3_store::query(active_sql, None) {
+        return Some((entries, poll_done_or_archived_ids().unwrap_or_default()));
     }
 
     let raw = run_t3(&["thread", "list", "--json"])?;
@@ -329,11 +282,7 @@ fn poll_done_or_archived_ids() -> Option<HashSet<String>> {
                            OR COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') = 'settled')) \
                ORDER BY COALESCE(t.deleted_at, t.archived_at, json_extract(t.payload_json, '$.archivedAt'), json_extract(t.payload_json, '$.settledAt'), t.updated_at) DESC \
                LIMIT 200;";
-    let raw = run_sqlite_json(sql)?;
-    if raw.trim().is_empty() {
-        return Some(HashSet::new());
-    }
-    let rows: Vec<ThreadIdRow> = serde_json::from_str(&raw).ok()?;
+    let rows: Vec<ThreadIdRow> = t3_store::query(sql, None)?;
     Some(rows.into_iter().map(|r| r.thread_id).collect())
 }
 
@@ -459,10 +408,9 @@ fn fetch_poll_data(
     let with_tasks = POLLS
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         .is_multiple_of(5);
-    let updates =
-        remote::bridge(&serde_json::json!({"action":"poll", "scheduledTasks": with_tasks}))
-            .and_then(|v| serde_json::from_value::<Vec<remote::Peer>>(v).ok())
-            .unwrap_or_default();
+    let updates = tokio::runtime::Handle::current()
+        .block_on(t3_mcp::poll(with_tasks))
+        .unwrap_or_default();
     // Scheduled jobs: a failed local read keeps the last known jobs.
     if let Some(local_jobs) = scheduled::poll_local_tasks() {
         *last_local_jobs = local_jobs;
@@ -657,12 +605,16 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                     continue;
                 };
                 tracing::info!(callsign, thread_id, "relaying message to t3 thread");
-                tokio::task::spawn_blocking(move || {
-                    let response = if let Some((environment, thread)) = remote::owner(&thread_id) {
-                        remote::bridge(&serde_json::json!({"action":"send", "arguments": {"environmentId":environment,"threadId":thread,"message":text}})).map(|v| v.to_string())
-                    } else { run_t3(&["thread", "send", &thread_id, &text]) };
-                    if let Some(out) = response {
-                        let _ = out;
+                tokio::spawn(async move {
+                    let sent = if let Some((environment, thread)) = remote::owner(&thread_id) {
+                        t3_mcp::send(&environment, &thread, &text).await.is_some()
+                    } else {
+                        let id = thread_id.clone();
+                        tokio::task::spawn_blocking(move || run_t3(&["thread", "send", &id, &text]).is_some())
+                            .await
+                            .unwrap_or(false)
+                    };
+                    if sent {
                         tracing::debug!(thread_id, "t3 send accepted");
                     } else {
                         tracing::error!(thread_id, "t3 thread send failed");
@@ -1698,7 +1650,7 @@ mod tests {
                 &mut wing,
                 &mut runway,
             );
-            world.snapshot().aircraft
+            world.snapshot().aircraft.to_vec()
         };
         let initial = poll(true, "2026-11-24T02:00:00Z", false);
         let get = |fleet: &[Aircraft], callsign: &str| {
@@ -2145,7 +2097,7 @@ mod tests {
 
     // ---------------------------------------------- scheduled jobs (Reapers)
 
-    use scheduled::{apply_jobs, parse_local_tasks, peer_tasks, JobEntry, ReaperCallsigns};
+    use scheduled::{apply_jobs, local_jobs, peer_tasks, JobEntry, ReaperCallsigns};
 
     const JOB_NOW: i64 = 1_800_000_000;
 
@@ -2227,8 +2179,11 @@ mod tests {
             )
             .unwrap();
         }
-        let raw = run_sqlite_json_at(&db, scheduled::SCHEDULED_TASKS_SQL).unwrap();
-        let jobs = parse_local_tasks(&raw);
+        let rows: Vec<serde_json::Value> =
+            t3_store::query_in(&mut None, &db, scheduled::SCHEDULED_TASKS_SQL, None).unwrap();
+        let rows = serde_json::Value::from(rows);
+        let raw = rows.to_string();
+        let jobs = local_jobs(serde_json::from_value(rows).unwrap());
         assert_eq!(jobs.len(), 2);
         let mut world = job_world();
         let mut reapers = ReaperCallsigns::default();

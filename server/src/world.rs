@@ -1415,6 +1415,7 @@ impl Aircraft {
                     GATE_HEADING
                 });
             curve.align(self.heading, end_heading);
+            curve.prepare(GROUND_BRAKE);
             self.taxi_curve = Some(curve);
         }
         let curve = self.taxi_curve.as_mut().unwrap();
@@ -1424,7 +1425,7 @@ impl Aircraft {
             TAXI_SPEED
         };
         let remaining = curve.remaining().max(0.0);
-        let want = curve.speed_limit(max, GROUND_BRAKE).min(
+        let want = curve.speed_limit(max).min(
             (2.0 * GROUND_BRAKE * remaining + (GROUND_BRAKE * dt).powi(2)).sqrt()
                 - GROUND_BRAKE * dt,
         );
@@ -2104,15 +2105,15 @@ pub fn refuel_formation_position(
 }
 
 /// Snapshot of the whole world, ready to serialise over the wire.
-#[derive(Clone, Debug, Serialize)]
-pub struct WorldSnapshot {
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct WorldSnapshot<'a> {
     /// Simulated seconds ticked so far; the client times heading and climb rates
     /// from this rather than from jittery frame arrival.
     pub sim_time: f64,
-    pub usage: crate::usage::UsageSnapshot,
-    pub aircraft: Vec<Aircraft>,
-    pub sectors: Vec<Sector>,
-    pub airports: Vec<Airport>,
+    pub usage: &'a crate::usage::UsageSnapshot,
+    pub aircraft: &'a [Aircraft],
+    pub sectors: &'a [Sector],
+    pub airports: &'a [Airport],
     pub omitted_threads: usize,
     /// Scheduled jobs beyond the Reaper ramps' capacity (shown as a count).
     pub omitted_jobs: usize,
@@ -2876,13 +2877,13 @@ impl World {
         }
     }
 
-    pub fn snapshot(&self) -> WorldSnapshot {
+    pub fn snapshot(&self) -> WorldSnapshot<'_> {
         WorldSnapshot {
             sim_time: self.sim_time,
-            usage: self.usage.clone(),
-            aircraft: self.aircraft.clone(),
-            sectors: self.sectors.clone(),
-            airports: self.airports.clone(),
+            usage: &self.usage,
+            aircraft: &self.aircraft,
+            sectors: &self.sectors,
+            airports: &self.airports,
             omitted_threads: self.omitted_threads,
             omitted_jobs: self.omitted_jobs,
         }

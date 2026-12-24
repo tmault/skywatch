@@ -34,6 +34,7 @@ export function createEnvironment({ scene, sun, hemisphere, state }) {
   function dress(entry, theme) {
     if (entry.root) disposeScenery(entry.root);
     entry.root = new THREE.Group();
+    entry.root.userData.keepSeparate = true; // rebuilt on theme change
     entry.parent.add(entry.root);
     entry.terrain = buildAlpineIsland(entry.root, { ...entry.spec, theme });
   }
@@ -49,6 +50,7 @@ export function createEnvironment({ scene, sun, hemisphere, state }) {
     surface.material.roughness = theme === 'winter' ? 1 : 0.3;
     if (countryside) disposeScenery(countryside);
     countryside = new THREE.Group();
+    countryside.userData.staticShadow = true;
     scene.add(countryside);
     if (theme === 'winter') buildWinterCountryside(countryside);
     if (backdrop) disposeScenery(backdrop);

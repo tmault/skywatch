@@ -91,18 +91,41 @@ export function dedupePolylines(polylines) {
   return runs;
 }
 
+// Routes are sampled every quarter unit so overlapping ones deduplicate and
+// endpoint blends land exactly. Drawing only needs a vertex where the heading has
+// turned by this much since the last one, so straights collapse to one quad.
+const MAX_TURN_PER_QUAD = 0.02; // radians
+function drawnIndices(points) {
+  const heading=i=>Math.atan2(points[i+1][1]-points[i][1],points[i+1][0]-points[i][0]);
+  const kept=[0];
+  let from=points.length>1?heading(0):0;
+  for(let i=1;i<points.length-1;i++) {
+    const next=heading(i), turn=Math.abs(Math.atan2(Math.sin(next-from),Math.cos(next-from)));
+    if(turn>MAX_TURN_PER_QUAD) {kept.push(i);from=next;}
+  }
+  if(points.length>1) kept.push(points.length-1);
+  return kept;
+}
+
+export const routeRibbon = (THREE, points, width, y, material) => routeRibbons(THREE, [points], width, y, material);
+
 // Flat ribbons give both pavement and paint the identical ground geometry,
 // with cross-width UVs (0..1) so painted lines support soft-edge anti-aliasing.
-export function routeRibbon(THREE, points, width, y, material) {
+// All runs share one mesh. Edges use the tangents of the full-density route.
+export function routeRibbons(THREE, runs, width, y, material) {
   const positions=[],uvs=[],indices=[];
-  let along=0;
-  for(let i=0;i<points.length;i++) {
-    if(i) along+=distance(points[i-1],points[i]);
-    const a=points[Math.max(0,i-1)], b=points[Math.min(points.length-1,i+1)];
-    const len=distance(a,b)||1, nx=-(b[1]-a[1])/len*width/2,nz=(b[0]-a[0])/len*width/2;
-    positions.push(points[i][0]+nx,y,points[i][1]+nz,points[i][0]-nx,y,points[i][1]-nz);
-    uvs.push(0,along,1,along);
-    if(i) {const k=i*2;indices.push(k-2,k,k-1,k-1,k,k+1);}
+  for(const points of runs) {
+    let along=0, previous=null;
+    for(const i of drawnIndices(points)) {
+      const k=positions.length/3;
+      if(previous!==null) along+=distance(points[previous],points[i]);
+      const a=points[Math.max(0,i-1)], b=points[Math.min(points.length-1,i+1)];
+      const len=distance(a,b)||1, nx=-(b[1]-a[1])/len*width/2,nz=(b[0]-a[0])/len*width/2;
+      positions.push(points[i][0]+nx,y,points[i][1]+nz,points[i][0]-nx,y,points[i][1]-nz);
+      uvs.push(0,along,1,along);
+      if(previous!==null) indices.push(k-2,k,k-1,k-1,k,k+1);
+      previous=i;
+    }
   }
   const geometry=new THREE.BufferGeometry();
   geometry.setAttribute('position',new THREE.Float32BufferAttribute(positions,3));

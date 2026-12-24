@@ -7,8 +7,8 @@
 FROM rust:1.100-slim-bookworm@sha256:7c7d4eb4d05b7781187a327809466cfddf29753f6defdc3d19a0e291951b7a37 AS build
 
 # The server resolves its static assets at CARGO_MANIFEST_DIR/../web (baked in
-# at compile time), and embeds scripts/t3_bridge.py with include_str!. Keep the
-# repository layout under /app so both resolve identically in the runtime image.
+# at compile time). Keep the repository layout under /app so it resolves
+# identically in the runtime image.
 WORKDIR /app/server
 
 # Dependency layer: build against stub sources so it is cached until the
@@ -19,14 +19,13 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs \
     && rm -rf src target/release/skywatch-server target/release/deps/skywatch_server* target/release/.fingerprint/skywatch-server-*
 
 COPY server/src ./src
-COPY scripts /app/scripts
 # Source mtimes can predate the stub build; force cargo to rebuild the crate.
 RUN touch src/main.rs && cargo build --release --locked
 
 # ---- runtime stage ---------------------------------------------------------
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
-# python3 (full stdlib: json, urllib): runs the embedded T3 MCP bridge and the healthcheck. T3's projection database is
+# python3 runs the healthcheck. T3's projection database is
 # read with the SQLite library bundled into skywatch-server, so no sqlite3 binary is needed.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 ca-certificates \

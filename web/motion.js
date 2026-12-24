@@ -126,3 +126,32 @@ export function groundContactWeight(state, altitude) {
 export function shouldReleaseFollow(state, altitude) {
   return state === 'departing' && (altitude || 0) > 5;
 }
+
+// Attitudes the reduced support hull is exact for; beyond them use every point.
+const SUPPORT_LIMIT = 0.6; // radians of pitch or roll
+
+/**
+ * The points that can be lowest at some pitch and roll within SUPPORT_LIMIT. A
+ * point is dropped only when another is at least as low across that whole range.
+ */
+export function supportPoints(points) {
+  const side = Math.tan(SUPPORT_LIMIT);
+  const along = side / Math.cos(SUPPORT_LIMIT);
+  return points.filter((p, i) => !points.some((q, j) => {
+    const dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
+    if (dy + side * Math.abs(dx) + along * Math.abs(dz) > 0) return false;
+    return dx !== 0 || dy !== 0 || dz !== 0 || j < i; // keep one of identical points
+  }));
+}
+
+/** Height of the airframe's lowest point relative to its origin, in model units. */
+export function lowestPoint({ contactPoints, support }, pitch, roll) {
+  const level = Math.abs(pitch) <= SUPPORT_LIMIT && Math.abs(roll) <= SUPPORT_LIMIT;
+  const sx = Math.sin(pitch), cx = Math.cos(pitch);
+  const sz = Math.sin(roll), cz = Math.cos(roll);
+  let bottom = Infinity;
+  for (const p of level ? support : contactPoints) {
+    bottom = Math.min(bottom, cx * (sz * p.x + cz * p.y) - sx * p.z);
+  }
+  return bottom;
+}

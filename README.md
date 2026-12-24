@@ -58,7 +58,7 @@ A 3D air-traffic-control view of AI agent threads, sub-agents, and provider rate
 │  • Demo script (seed.rs) when SKYWATCH_T3=0                        │
 │  • T3 adapter (adapters/t3.rs + remote.rs) when SKYWATCH_T3=1      │
 └───────┬───────────────────────────┬────────────────────────┬───────┘
-        │ bundled SQLite (RO)       │ Python t3_bridge.py    │ t3 CLI (host)
+        │ bundled SQLite (RO)       │ MCP over HTTP          │ t3 CLI (host)
         ▼                           ▼                        ▼
   ~/.t3/userdata/             T3 MCP endpoint         Local reachability
   statev2.sqlite (RO)         (linked devices &       probe & local
@@ -67,7 +67,7 @@ A 3D air-traffic-control view of AI agent threads, sub-agents, and provider rate
 
 - **Server (`server/`)**: Single Rust binary using `axum`, `tokio`, `tower-http`, and `serde`. Owns all simulation state, ticks at 20 Hz, and broadcasts full world snapshots/deltas over `/ws` while serving static files from `web/` and a plain-text `ok` on `/health`.
 - **Client (`web/`)**: Pure ES-module Three.js client with no build step. Handles two-stage position/heading smoothing with rate-limited bank and pitch (`motion.js`), procedural aircraft geometry and provider liveries (`aircraft.js`, `livery.js`), alpine terrain and water (`alpine.js`), runway lighting and landing-light shaders (`runway-lights.js`, `runway-events.js`), local-model banners and aerobatics (`local-flair.js`), tanker countdowns (`tanker.js`), and the radio panel (`radio.js`).
-- **T3 Adapter (`server/src/adapters/t3.rs`, `remote.rs`, `scripts/t3_bridge.py`)**: Polls T3 off-lock so external I/O never stalls the 20 Hz tick. Local threads, pending requests, usage-limit waits, and sub-agents are queried strictly read-only from T3's SQLite projection (`statev2.sqlite`) with a CLI fallback (`t3 thread list --json`). Linked peer environments are polled through an embedded Python 3 MCP bridge (`scripts/t3_bridge.py`) using a dedicated paired OAuth token; failed or partial peer polls retain last-known aircraft with an offline marker instead of deleting them.
+- **T3 Adapter (`server/src/adapters/t3.rs`, `t3_store.rs`, `t3_mcp.rs`, `remote.rs`)**: Polls T3 off-lock so external I/O never stalls the 20 Hz tick. Local threads, pending requests, usage-limit waits, and sub-agents are queried strictly read-only from T3's SQLite projection (`statev2.sqlite`), over one long-lived connection that re-queries only after T3 commits a change, with a CLI fallback (`t3 thread list --json`). Linked peer environments are polled concurrently over one reused MCP session using a dedicated paired OAuth token; failed or partial peer polls retain last-known aircraft with an offline marker instead of deleting them.
 
 ## Quick Start (Demo Mode)
 
@@ -96,7 +96,7 @@ Live T3 mode is enabled by default (`SKYWATCH_T3=1`, or whenever `SKYWATCH_T3` i
 
 - T3 running locally with its projection database at `~/.t3/userdata/statev2.sqlite` (or `$T3CODE_HOME/userdata/statev2.sqlite`).
 - The `t3` CLI, found on `PATH` (including the `t3.cmd` shim on Windows) or in `~/.t3/bin`, the launcher T3 Code installs. Used for linked-device reachability probes and relaying radio messages to local threads. Override with `SKYWATCH_T3_CLI`.
-- Python 3 (used by the embedded MCP bridge for linked-device polling and remote message relay). Skywatch uses the first of `python3` or `python` that works, or `py -3` first on Windows. Override with `SKYWATCH_PYTHON`.
+- Python 3, only to run the one-off pairing script below for linked devices.
 
 T3's projection database is read with SQLite compiled into the server, so no `sqlite3` binary is needed.
 
@@ -130,7 +130,7 @@ cargo run --release
 
 Building needs the Rust MSVC toolchain (its C compiler builds the bundled SQLite). Skywatch reads T3 data from `%USERPROFILE%\.t3`, finds `t3.cmd` on `PATH` or in `%USERPROFILE%\.t3\bin`, and talks to T3 on loopback without going through any configured proxy. A T3 origin of `0.0.0.0` (from `t3 --lan`) is rewritten to `127.0.0.1`, since Windows can't connect to a wildcard address.
 
-If a work machine still doesn't connect, the server log names the cause: a missing `t3` CLI or Python, a missing or expired token, or the connection error. Point Skywatch at the right pieces with `SKYWATCH_T3_CLI`, `SKYWATCH_PYTHON`, `T3CODE_HOME`, or `SKYWATCH_T3_MCP_URL`.
+If a work machine still doesn't connect, the server log names the cause: a missing `t3` CLI, a missing or expired token, or the connection error. Point Skywatch at the right pieces with `SKYWATCH_T3_CLI`, `T3CODE_HOME`, or `SKYWATCH_T3_MCP_URL`.
 
 ### Environment Variables
 
@@ -144,14 +144,13 @@ If a work machine still doesn't connect, the server log names the cause: a missi
 | `SKYWATCH_T3_MCP_URL` | from `server-runtime.json` | Explicit T3 MCP endpoint URL (e.g. `http://127.0.0.1:3773/mcp`) |
 | `SKYWATCH_T3_TOKEN_FILE` | `~/.config/skywatch/t3-mcp-token` | Path to the paired MCP bearer token file |
 | `SKYWATCH_T3_CLI` | found on `PATH`, then `~/.t3/bin` | Full path to the `t3` CLI, such as `t3.cmd` on Windows |
-| `SKYWATCH_PYTHON` | `python3`, `python`, or `py -3` | Python 3 interpreter for the MCP bridge |
 | `SKYWATCH_SUBAGENT_LINGER_SECS` | `600` | Seconds recently finished sub-agents stay on their parent's wing before peeling off |
 
 When the number of active threads exceeds display capacity, the HUD status bar reports how many threads are omitted. Remote aircraft and actions carry both environment and thread identity so IDs never collide across devices.
 
 ## Docker Usage
 
-The repository ships a multi-stage `Dockerfile` (digest-pinned Rust build stage with `cargo build --locked`, then a slim Debian runtime holding `skywatch-server`, `web/` assets, and `python3`), a default demo `docker-compose.yml`, and a live-T3 overlay `docker-compose.live.yml`.
+The repository ships a multi-stage `Dockerfile` (digest-pinned Rust build stage with `cargo build --locked`, then a slim Debian runtime holding `skywatch-server`, `web/` assets, and `python3` for the healthcheck), a default demo `docker-compose.yml`, and a live-T3 overlay `docker-compose.live.yml`.
 
 Nothing credential- or database-related is baked into the image (`.dockerignore` excludes `.git`, `target/`, SQLite files, tokens, and `.env*`). The container runs as a non-root user (`UID`/`GID` 1000 by default) with a read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`, and a `/health` healthcheck.
 
@@ -181,10 +180,10 @@ Overrides: `T3_USERDATA` (default `~/.t3/userdata`), `SKYWATCH_T3_TOKEN_PATH` (d
 
 **What works from the container:**
 - **Local threads**: `~/.t3/userdata` is bind-mounted read-only so the server can open `statev2.sqlite` read-only along with its adjacent `-wal`/`-shm` files. (Because the whole `userdata` directory is mounted read-only, other files in that directory are also readable inside the container.)
-- **Linked devices & remote messages**: The bundled Python MCP bridge reads the paired token from a Compose secret (`/run/secrets/skywatch_t3_token`, never an image layer or environment variable) and talks to T3's loopback MCP listener via `network_mode: host`.
+- **Linked devices & remote messages**: The server's MCP client reads the paired token from a Compose secret (`/run/secrets/skywatch_t3_token`, never an image layer or environment variable) and talks to T3's loopback MCP listener via `network_mode: host`.
 
 **What does not work from the container:**
-- The host **`t3` CLI** is not included in the image, so features that shell out to it are unavailable: the periodic linked-device reachability probe (`t3 environment list`) and relaying radio messages to **local** threads (`t3 thread send`). Relaying messages to threads on linked devices goes through the MCP bridge and works.
+- The host **`t3` CLI** is not included in the image, so features that shell out to it are unavailable: the periodic linked-device reachability probe (`t3 environment list`) and relaying radio messages to **local** threads (`t3 thread send`). Relaying messages to threads on linked devices goes through MCP and works.
 - **`network_mode: host`** exposes `SKYWATCH_PORT` directly on all host interfaces because the server binds `0.0.0.0`. Firewall the port or restrict access to loopback/tailnet (see [Security](#security)). A bridge-networked container cannot reach T3's loopback-only MCP listener.
 
 If the paired token expires, re-run `python3 scripts/pair_t3.py` and restart the container.

@@ -1,14 +1,14 @@
 //! Scheduled jobs flown as Reaper drones (read-only).
 //!
 //! T3's own scheduled tasks are the source on every OS: the local projection
-//! database, and linked devices through the MCP bridge. Only summary columns
+//! database, and linked devices through T3's MCP endpoint. Only summary columns
 //! are read; task prompts, webhook tokens and secrets never leave T3, and
 //! nothing here can run, enable, disable or edit a task. OS schedulers
 //! (cron, systemd timers, launchd, Task Scheduler) plug in later behind
 //! [`JobSource`]; see `docs/scheduled-jobs.md`.
 
 use super::fleet::{airport_for_key, bind_conversation, classify_zone};
-use super::{remote, t3::run_sqlite_json};
+use super::{remote, t3_store};
 use crate::world::{humanize_schedule, Aircraft, Airport, ScheduledJob, World};
 use serde::Deserialize;
 use serde_json::Value;
@@ -45,7 +45,7 @@ fn bool_ish<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
 
 /// A local `scheduled_tasks` row (see [`SCHEDULED_TASKS_SQL`]).
 #[derive(Deserialize)]
-struct TaskRow {
+pub(super) struct TaskRow {
     task_id: String,
     title: String,
     #[serde(deserialize_with = "bool_ish")]
@@ -60,8 +60,8 @@ struct TaskRow {
     project: Option<String>,
 }
 
-/// A linked device's task as the bridge relays `list_scheduled_tasks`.
-/// Unknown fields (a prompt, if a bridge ever sent one) are dropped here.
+/// A linked device's task as [`super::t3_mcp`] relays `list_scheduled_tasks`.
+/// Unknown fields (a prompt, if one were ever relayed) are dropped here.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RemoteTask {
@@ -101,9 +101,8 @@ fn job(
     }
 }
 
-/// Parse local rows (the JSON `run_sqlite_json` yields).
-pub(super) fn parse_local_tasks(raw: &str) -> Vec<JobEntry> {
-    let rows: Vec<TaskRow> = serde_json::from_str(raw).unwrap_or_default();
+/// Jobs for the rows [`SCHEDULED_TASKS_SQL`] yields.
+pub(super) fn local_jobs(rows: Vec<TaskRow>) -> Vec<JobEntry> {
     rows.into_iter()
         .map(|r| JobEntry {
             key: r.task_id,
@@ -125,7 +124,7 @@ pub(super) fn parse_local_tasks(raw: &str) -> Vec<JobEntry> {
 
 /// Local T3 scheduled tasks, read-only from the projection database.
 pub(super) fn poll_local_tasks() -> Option<Vec<JobEntry>> {
-    run_sqlite_json(SCHEDULED_TASKS_SQL).map(|raw| parse_local_tasks(&raw))
+    t3_store::query(SCHEDULED_TASKS_SQL, None).map(local_jobs)
 }
 
 /// A linked device's tasks, keyed by environment so equal task ids on two

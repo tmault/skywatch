@@ -278,7 +278,7 @@ export function createRunwayEvents(scene, opts) {
       color,
       transparent: true,
       depthWrite: false,
-      side: THREE.DoubleSide,
+      side: THREE.DoubleSide, forceSinglePass: true,
       toneMapped: false,
     });
     const ring = new THREE.Mesh(ringGeo, mat);
@@ -301,7 +301,7 @@ export function createRunwayEvents(scene, opts) {
       color,
       transparent: true,
       depthWrite: false,
-      side: THREE.DoubleSide,
+      side: THREE.DoubleSide, forceSinglePass: true,
       blending: THREE.AdditiveBlending,
       toneMapped: false,
     });

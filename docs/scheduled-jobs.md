@@ -3,8 +3,8 @@
 Skywatch visualises T3 scheduled tasks read-only on Windows, macOS and Linux.
 The local adapter reads an explicit summary-column allowlist from T3's SQLite
 projection with bundled SQLite in read-only mode. Linked environments use the
-existing Python MCP bridge: enumerate projects, then `list_scheduled_tasks` for
-each project with its owning `environmentId`. The bridge strips prompts and
+server's MCP client: enumerate projects, then `list_scheduled_tasks` for
+each project with its owning `environmentId`. The client strips prompts and
 webhook metadata before returning summaries. A failed or incomplete listing
 keeps the previous list; a successful empty list removes jobs. Remote fields
 not supplied by T3 (such as last-run time or count) are shown as unknown/omitted.

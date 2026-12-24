@@ -4,7 +4,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
 use crate::world::{State as AircraftState, World, WorldSnapshot};
@@ -63,13 +63,23 @@ pub struct HubState {
     pub adapter_tx: AdapterTx,
 }
 
-fn snapshot_frame(snapshot: &WorldSnapshot) -> String {
-    serde_json::json!({ "type": "snapshot", "snapshot": snapshot }).to_string()
+#[derive(Serialize)]
+struct Frame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    snapshot: WorldSnapshot<'a>,
 }
 
-/// Public so the sim ticker in main.rs can build delta frames.
-pub fn delta_json(snapshot: &WorldSnapshot) -> String {
-    serde_json::json!({ "type": "delta", "snapshot": snapshot }).to_string()
+fn frame_json(kind: &'static str, snapshot: WorldSnapshot<'_>) -> String {
+    serde_json::to_string(&Frame { kind, snapshot }).expect("snapshots always serialize")
+}
+
+/// Advance the world one step. Returns the delta frame to broadcast, or `None`
+/// when no client is connected to receive one.
+pub async fn tick(world: &SharedWorld, deltas: &broadcast::Sender<String>, dt: f32) -> Option<String> {
+    let mut world = world.lock().await;
+    world.tick(dt);
+    (deltas.receiver_count() > 0).then(|| frame_json("delta", world.snapshot()))
 }
 
 /// Handle a parsed client frame: log it, apply immediate world effects,
@@ -130,12 +140,14 @@ async fn handle_socket(socket: WebSocket, state: HubState) {
     tracing::info!("ws client connected");
 
     // First frame: full snapshot of the current world.
-    let snap = state.world.lock().await.snapshot();
-    if tx.send(Message::Text(snapshot_frame(&snap))).await.is_err() {
+    let (first, mut delta_rx) = {
+        let world = state.world.lock().await;
+        // Subscribe under the lock so no tick falls between the snapshot and the deltas.
+        (frame_json("snapshot", world.snapshot()), state.deltas.subscribe())
+    };
+    if tx.send(Message::Text(first)).await.is_err() {
         return;
     }
-
-    let mut delta_rx = state.deltas.subscribe();
 
     loop {
         tokio::select! {
@@ -186,6 +198,23 @@ async fn handle_socket(socket: WebSocket, state: HubState) {
 mod tests {
     use super::*;
     use crate::world::{Aircraft, Kind};
+
+    #[tokio::test]
+    async fn ticks_always_simulate_but_only_serialize_for_connected_clients() {
+        let world: SharedWorld = Arc::new(Mutex::new(World::new()));
+        world.lock().await.add(Aircraft::new("SKY1", Kind::Agent));
+        let (deltas, receiver) = broadcast::channel(8);
+        drop(receiver);
+        assert!(tick(&world, &deltas, 0.05).await.is_none());
+        assert!((world.lock().await.snapshot().sim_time - 0.05).abs() < 1e-6);
+
+        let _client = deltas.subscribe();
+        let frame = tick(&world, &deltas, 0.05).await.unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["type"], "delta");
+        assert_eq!(frame["snapshot"]["aircraft"][0]["callsign"], "SKY1");
+        assert!(frame["snapshot"]["airports"].is_array());
+    }
 
     #[tokio::test]
     async fn scheduled_jobs_ignore_messages_and_approvals_before_forwarding() {

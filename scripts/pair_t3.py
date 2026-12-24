@@ -7,7 +7,7 @@ from pathlib import Path
 
 home = Path(os.environ.get('T3CODE_HOME') or Path.home() / '.t3')
 origin = json.loads((home / 'userdata' / 'server-runtime.json').read_text(encoding='utf-8'))['origin'].rstrip('/')
-# Same rules as the bridge: wildcard binds become loopback, and loopback skips proxies.
+# Same rules as the server's MCP client: wildcard binds become loopback, and loopback skips proxies.
 parts = urllib.parse.urlsplit(origin)
 wildcard = {'0.0.0.0': '127.0.0.1', '::': '[::1]'}
 if parts.hostname in wildcard:

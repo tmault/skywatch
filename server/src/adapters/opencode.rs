@@ -6,6 +6,7 @@ use crate::{
     ws::{ClientFrame, SharedWorld},
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use futures_util::{future, stream, StreamExt, TryStreamExt};
 use reqwest::{Client, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
@@ -330,21 +331,58 @@ struct Snapshot {
     permissions: HashMap<String, String>,
     airports: Vec<Airport>,
 }
+/// Live sessions whose requests may be in flight at once.
+const SESSION_CONCURRENCY: usize = 8;
+/// What a live session is waiting on.
+struct Activity {
+    pending: Vec<Permission>,
+    forms: Vec<Value>,
+    /// Latest assistant message, fetched only for a running, unblocked session.
+    latest: Option<Value>,
+}
 impl Api {
+    async fn activity(&self, id: &str, running: bool) -> Result<Activity> {
+        let (pending, forms) = future::try_join(
+            self.permissions(id),
+            self.get::<Data<Vec<Value>>>(&["api", "session", id, "form"]),
+        )
+        .await?;
+        let forms = forms.data;
+        let latest = if running && pending.is_empty() && forms.is_empty() {
+            let messages: Page<Value> = self
+                .request(
+                    &["api", "session", id, "message"],
+                    &[("type", "assistant"), ("order", "desc"), ("limit", "1")],
+                    None,
+                )
+                .await?;
+            messages.data.into_iter().next()
+        } else {
+            None
+        };
+        Ok(Activity { pending, forms, latest })
+    }
     async fn poll(&self, old_airports: &[Airport]) -> Result<Snapshot> {
-        let mut sessions = self.sessions(false).await?;
-        sessions.extend(self.sessions(true).await?);
-        let active: Data<HashMap<String, Value>> = self.get(&["api", "session", "active"]).await?;
-        let projects: Vec<Project> = self.get(&["api", "project"]).await?;
+        let (mut sessions, projects, machines) = future::try_join3(
+            self.sessions(false),
+            self.get::<Vec<Project>>(&["api", "project"]),
+            // Optional: a failure here only marks the satellites offline.
+            async { Ok(self.get::<Data<Vec<Machine>>>(&["api", "experimental", "machine"]).await) },
+        )
+        .await?;
+        // Listed after the live sessions so one archived in between is not missed.
+        let (archived_sessions, active) = future::try_join(
+            self.sessions(true),
+            self.get::<Data<HashMap<String, Value>>>(&["api", "session", "active"]),
+        )
+        .await?;
+        sessions.extend(archived_sessions);
         let projects: HashMap<_, _> = projects
             .into_iter()
             .map(|p| (p.id, p.name.unwrap_or(p.canonical)))
             .collect();
         let mut airports = vec![Airport::home("local", "OpenCode")];
-        match self
-            .get::<Data<Vec<Machine>>>(&["api", "experimental", "machine"])
-            .await
-        {
+        match machines {
             Ok(machines) => {
                 for (i, m) in machines
                     .data
@@ -378,13 +416,23 @@ impl Api {
             .iter()
             .filter_map(|s| s.parent_id.as_ref().map(|p| (s.id.clone(), p.clone())))
             .collect();
+        let requests: Vec<_> = sessions
+            .iter()
+            .filter(|s| s.time.archived.is_none())
+            .map(|s| self.activity(&s.id, active.data.contains_key(&s.id)))
+            .collect();
+        let activity: Vec<Activity> = stream::iter(requests)
+            .buffered(SESSION_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let mut activity = activity.into_iter();
         for s in sessions {
             if s.time.archived.is_some() {
                 archived.insert(s.id);
                 continue;
             }
-            let pending = self.permissions(&s.id).await?;
-            let forms: Data<Vec<Value>> = self.get(&["api", "session", &s.id, "form"]).await?;
+            let Activity { pending, forms, latest } =
+                activity.next().expect("one activity per live session");
             if let Some(p) = pending.first() {
                 permissions.insert(s.id.clone(), p.id.clone());
             }
@@ -408,7 +456,7 @@ impl Api {
                 updated_at: Some(format_rfc3339(s.time.updated / 1000)),
                 ..Default::default()
             };
-            if !pending.is_empty() || !forms.data.is_empty() {
+            if !pending.is_empty() || !forms.is_empty() {
                 e.status = "running".into();
                 e.pending = 1;
                 e.pending_kind = Some(
@@ -419,19 +467,10 @@ impl Api {
                     }
                     .into(),
                 );
-            } else if running {
-                let messages: Page<Value> = self
-                    .request(
-                        &["api", "session", &s.id, "message"],
-                        &[("type", "assistant"), ("order", "desc"), ("limit", "1")],
-                        None,
-                    )
-                    .await?;
-                if messages.data.first().is_some_and(|m| quota_retry(m, now)) {
-                    e.status = "waiting".into();
-                    e.usage_limit_code = Some("api_error_429".into());
-                    // Retry deadline is deliberately NOT put in the quota-reset field.
-                }
+            } else if latest.is_some_and(|m| quota_retry(&m, now)) {
+                e.status = "waiting".into();
+                e.usage_limit_code = Some("api_error_429".into());
+                // Retry deadline is deliberately NOT put in the quota-reset field.
             }
             if let Some(root) = root_parent(&s.id, &parents, &ids) {
                 if !is_working_status(&e.status)

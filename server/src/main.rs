@@ -34,7 +34,8 @@ async fn main() {
         .unwrap_or_else(|error| panic!("{error}"));
 
     let world: SharedWorld = Arc::new(Mutex::new(World::new()));
-    let (deltas, _delta_rx) = broadcast::channel::<String>(BROADCAST_CAPACITY);
+    // Keep no receiver here: the ticker skips building frames while none exist.
+    let (deltas, _) = broadcast::channel::<String>(BROADCAST_CAPACITY);
     let (adapter_tx, mut adapter_rx) = mpsc::channel(ADAPTER_CHANNEL_BUFFER);
 
     // Demo mode: seed a fixed cast and run the scripted state machine.
@@ -88,7 +89,7 @@ async fn main() {
         tokio::spawn(async move { while adapter_rx.recv().await.is_some() {} });
     }
 
-    // Sim ticker: advance the world at 20 Hz and broadcast full snapshots.
+    // Sim ticker: advance the world at 20 Hz and broadcast full snapshots to any clients.
     {
         let world = Arc::clone(&world);
         let deltas = deltas.clone();
@@ -96,14 +97,10 @@ async fn main() {
             let mut interval = tokio::time::interval(TICK_INTERVAL);
             loop {
                 interval.tick().await;
-                let snapshot = {
-                    let mut world = world.lock().await;
-                    world.tick(TICK_INTERVAL.as_secs_f32());
-                    world.snapshot()
-                };
-                let frame = ws::delta_json(&snapshot);
-                // Fine if nobody is listening yet.
-                let _ = deltas.send(frame);
+                if let Some(frame) = ws::tick(&world, &deltas, TICK_INTERVAL.as_secs_f32()).await {
+                    // Fails only if the last client just left.
+                    let _ = deltas.send(frame);
+                }
             }
         });
     }
