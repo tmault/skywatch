@@ -24,7 +24,7 @@ jobs:
         working-directory: server
     steps:
       - uses: actions/checkout@v4
-      # The runner image already includes stable Rust.
+      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
