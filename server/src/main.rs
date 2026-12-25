@@ -1,4 +1,5 @@
 mod adapters;
+mod gzip;
 mod platform;
 mod seed;
 mod time;
@@ -11,34 +12,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::http::header::{CACHE_CONTROL, VARY};
+use axum::http::header::{ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, VARY};
 use axum::http::{HeaderValue, Method, StatusCode};
-use axum::middleware::map_response;
 use axum::response::Response;
 use axum::routing::{any, get, MethodRouter, Router};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tower::ServiceExt;
-use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
-use tower_http::compression::CompressionLayer;
 use tower_http::services::ServeDir;
-use tower_http::CompressionLevel;
 
+use crate::gzip::Gzipped;
 use crate::world::World;
 use crate::ws::{HubState, SharedWorld};
 
 const TICK_INTERVAL: Duration = Duration::from_millis(50);
 const BROADCAST_CAPACITY: usize = 64;
 const ADAPTER_CHANNEL_BUFFER: usize = 64;
-
-/// Gzip for static files. Level 4 halves the CPU time of the default level for a
-/// 6% larger transfer; files under 1 KB would not travel any faster.
-fn gzip() -> CompressionLayer<impl Predicate> {
-    CompressionLayer::new()
-        .quality(CompressionLevel::Precise(4))
-        .compress_when(SizeAbove::new(1024).and(NotForContentType::IMAGES))
-}
 
 #[tokio::main]
 async fn main() {
@@ -150,50 +140,54 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
-/// Serves the browser client; unknown paths fall back to index.html with 200.
+/// Serves the browser client, gzipped for clients that accept it. Unknown paths fall
+/// back to index.html with 200.
 fn static_files(web_dir: &Path) -> MethodRouter {
     let serve_dir = ServeDir::new(web_dir);
-    let index_bytes = std::fs::read(web_dir.join("index.html")).expect("web/index.html");
+    let gzipped = Arc::new(Gzipped::new(web_dir));
+    let index = Bytes::from(std::fs::read(web_dir.join("index.html")).expect("web/index.html"));
+    let index_gzipped = gzip::gzip(&index);
     // Not `get`, which empties a HEAD body too early and reports a length of zero.
     // ServeDir turns away other methods.
     any(move |mut req: Request| {
-        // Answer HEAD as GET, so the gzip layer sees the real body and sets the same
-        // headers. The HTTP server never sends a body for HEAD.
+        // Answer HEAD as GET so both send the same headers. The HTTP server never
+        // sends a body for HEAD.
         if req.method() == Method::HEAD {
             *req.method_mut() = Method::GET;
         }
-        let serve_dir = serve_dir.clone();
-        let index_bytes = index_bytes.clone();
+        let (serve_dir, gzipped) = (serve_dir.clone(), Arc::clone(&gzipped));
+        let (index, index_gzipped) = (index.clone(), index_gzipped.clone());
         async move {
-            let mut res = serve_dir.oneshot(req).await.unwrap();
+            let accepts_gzip = gzip::accepted(req.headers());
+            let path = req.uri().path().to_owned();
+            let mut res = serve_dir.oneshot(req).await.unwrap().map(Body::new);
+            let mut smaller = None;
             if res.status() == StatusCode::NOT_FOUND {
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/html")
-                    .header("cache-control", "no-cache")
-                    .body(Body::from(index_bytes))
-                    .unwrap()
-            } else {
-                res.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-                res.map(Body::new)
+                res = Response::new(Body::from(index));
+                res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html"));
+                smaller = accepts_gzip.then_some(index_gzipped);
+            } else if res.status() == StatusCode::OK && accepts_gzip {
+                smaller = gzipped.get(&path).await;
             }
+            if let Some(bytes) = smaller {
+                *res.body_mut() = Body::from(bytes);
+                let headers = res.headers_mut();
+                headers.remove(ACCEPT_RANGES);
+                headers.remove(CONTENT_LENGTH); // set again from the new body
+                headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            // On every response, 304s and byte ranges included, so caches keep both forms apart.
+            res.headers_mut().insert(VARY, HeaderValue::from_static("accept-encoding"));
+            res.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            res
         }
     })
-    .layer(gzip())
-    // The gzip layer leaves this off 304s and byte ranges, where caches need it too.
-    .layer(map_response(|mut res: Response| async {
-        res.headers_mut().insert(VARY, HeaderValue::from_static("accept-encoding"));
-        res
-    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::header::{
-        ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, DATE, IF_MODIFIED_SINCE, LAST_MODIFIED, RANGE,
-        TRANSFER_ENCODING,
-    };
+    use axum::http::header::{ACCEPT_ENCODING, DATE, IF_MODIFIED_SINCE, LAST_MODIFIED, RANGE};
     use axum::http::{HeaderMap, HeaderName};
 
     const GZIP: (HeaderName, &str) = (ACCEPT_ENCODING, "gzip");
@@ -227,8 +221,6 @@ mod tests {
             let res = req.send().await.unwrap();
             let (status, mut headers) = (res.status(), res.headers().clone());
             headers.remove(DATE);
-            // Describes how the body is sent, so HEAD may leave it out.
-            headers.remove(TRANSFER_ENCODING);
             (status, headers, res.bytes().await.unwrap().len())
         }
 
@@ -258,6 +250,7 @@ mod tests {
         assert_eq!((status, headers[CONTENT_ENCODING].as_bytes()), (StatusCode::OK, &b"gzip"[..]));
         assert_eq!(vary(&headers), ["accept-encoding"]);
         assert!(small * 2 < plain, "{small} of {plain} bytes");
+        assert_eq!(headers[CONTENT_LENGTH], small.to_string());
 
         let modified = headers[LAST_MODIFIED].to_str().unwrap();
         let (status, headers, body) = site.get("/large.js", &[GZIP, (IF_MODIFIED_SINCE, modified)]).await;

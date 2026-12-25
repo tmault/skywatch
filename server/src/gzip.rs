@@ -1,0 +1,140 @@
+//! Gzipped copies of the web files. Each file is compressed once, off the async
+//! runtime, and the copy is reused until the file changes on disk.
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use axum::body::Bytes;
+use axum::http::header::ACCEPT_ENCODING;
+use axum::http::HeaderMap;
+use flate2::{write::GzEncoder, Compression};
+use tokio::sync::Mutex;
+
+/// Smaller files would not travel any faster.
+const MIN_SIZE: u64 = 1024;
+
+/// Tells an edited file from the one that was compressed.
+type Stamp = (SystemTime, u64);
+
+struct File {
+    path: PathBuf,
+    /// Held while compressing, so simultaneous requests share one result.
+    copy: Mutex<Option<(Stamp, Bytes)>>,
+}
+
+/// The files present at startup by URL path. The set is fixed, so requests cannot
+/// grow it; a file added later is served uncompressed until the next restart.
+pub struct Gzipped(HashMap<String, File>);
+
+impl Gzipped {
+    pub fn new(web_dir: &Path) -> Self {
+        let mut files = HashMap::new();
+        add_dir(web_dir, "/", &mut files);
+        Self(files)
+    }
+
+    /// The current gzipped copy of the file at `url_path`, if it has one.
+    pub async fn get(&self, url_path: &str) -> Option<Bytes> {
+        let file = self.0.get(url_path)?;
+        let mut copy = file.copy.lock().await;
+        let meta = tokio::fs::metadata(&file.path).await.ok()?;
+        if meta.len() < MIN_SIZE {
+            return None;
+        }
+        let stamp = (meta.modified().ok()?, meta.len());
+        if let Some((_, bytes)) = copy.as_ref().filter(|(made_from, _)| *made_from == stamp) {
+            return Some(bytes.clone());
+        }
+        let path = file.path.clone();
+        let bytes = tokio::task::spawn_blocking(move || std::fs::read(path).map(|raw| gzip(&raw)));
+        let bytes = bytes.await.ok()?.ok()?;
+        *copy = Some((stamp, bytes.clone()));
+        Some(bytes)
+    }
+}
+
+fn add_dir(dir: &Path, url: &str, files: &mut HashMap<String, File>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if path.is_dir() {
+            add_dir(&path, &format!("{url}{name}/"), files);
+        } else if matches!(path.extension().and_then(|e| e.to_str()), Some("html" | "js" | "css" | "json" | "svg")) {
+            let url = if name == "index.html" { url.to_owned() } else { format!("{url}{name}") };
+            files.insert(url, File { path, copy: Mutex::default() });
+        }
+    }
+}
+
+pub fn gzip(raw: &[u8]) -> Bytes {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(raw).expect("writing to memory cannot fail");
+    encoder.finish().expect("writing to memory cannot fail").into()
+}
+
+/// Whether the client takes gzip. A `gzip` entry outranks `*`, and `q=0` refuses.
+pub fn accepted(headers: &HeaderMap) -> bool {
+    let mut any = false;
+    for value in headers.get_all(ACCEPT_ENCODING) {
+        for entry in value.to_str().unwrap_or("").split(',') {
+            let mut parts = entry.split(';').map(str::trim);
+            let coding = parts.next().unwrap_or("");
+            let quality = parts.find_map(|p| p.strip_prefix("q=").or(p.strip_prefix("Q=")));
+            let wanted = quality.is_none_or(|q| q.trim().parse::<f32>().is_ok_and(|q| q > 0.0));
+            if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                return wanted;
+            }
+            any |= coding == "*" && wanted;
+        }
+    }
+    any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    fn unzip(bytes: &[u8]) -> String {
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(bytes).read_to_string(&mut text).unwrap();
+        text
+    }
+
+    #[tokio::test]
+    async fn a_file_is_compressed_once_until_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("vendor")).unwrap();
+        let path = dir.path().join("vendor/a.js");
+        std::fs::write(&path, "old line\n".repeat(500)).unwrap();
+        let gzipped = Gzipped::new(dir.path());
+
+        let (first, second) = tokio::join!(gzipped.get("/vendor/a.js"), gzipped.get("/vendor/a.js"));
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first.as_ptr(), second.as_ptr(), "simultaneous requests share one copy");
+        assert_eq!(gzipped.get("/vendor/a.js").await.unwrap().as_ptr(), first.as_ptr());
+        assert_eq!(unzip(&first), "old line\n".repeat(500));
+
+        std::fs::write(&path, "new line!\n".repeat(500)).unwrap();
+        assert_eq!(unzip(&gzipped.get("/vendor/a.js").await.unwrap()), "new line!\n".repeat(500));
+
+        for missing in ["/vendor/../vendor/a.js", "//vendor/a.js", "/vendor/%61.js", "/b.js"] {
+            assert!(gzipped.get(missing).await.is_none(), "{missing}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(gzipped.get("/vendor/a.js").await.is_none());
+    }
+
+    #[test]
+    fn accept_encoding_is_honoured() {
+        let accepts = |value: &str| accepted(&HeaderMap::from_iter([(ACCEPT_ENCODING, value.parse().unwrap())]));
+        for yes in ["gzip", "gzip, deflate, br, zstd", "br;q=1.0, GZIP;q=0.5", "*", "br, *;q=0.1"] {
+            assert!(accepts(yes), "{yes}");
+        }
+        for no in ["", "br", "identity", "gzip;q=0", "gzip; q=0.000, *", "*;q=0", "gzip;q=nonsense"] {
+            assert!(!accepts(no), "{no}");
+        }
+        assert!(!accepted(&HeaderMap::new()));
+    }
+}
