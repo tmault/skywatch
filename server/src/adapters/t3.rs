@@ -26,6 +26,8 @@ use tokio::sync::mpsc;
 
 /// Poll interval for the thread list & subagents.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// Rest between reachability probes through the T3 CLI.
+const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 /// How many actively working threads to fly concurrently.
 const MAX_AIRCRAFT: usize = 6;
 /// Recently finished sub-agents linger on the wing briefly before peeling off.
@@ -99,7 +101,14 @@ fn discover_airports_fast(home_name: &str, reachability: &HashMap<String, bool>)
     airports
 }
 
-/// Live reachability probe via `t3 environment list --json` (runs on a slower cadence).
+/// Whether some linked device has no status from T3's MCP server, which otherwise
+/// overrides whatever the CLI reports.
+fn needs_probe(airports: &[Airport], cache: &remote::Cache) -> bool {
+    airports.iter().skip(1).any(|satellite| !cache.knows(&satellite.id))
+}
+
+/// Live reachability probe via `t3 environment list --json`. The CLI can take over
+/// a second of CPU time, so it runs rarely and only when [`needs_probe`] says so.
 fn probe_environment_reachability() -> HashMap<String, bool> {
     let mut map = HashMap::new();
     if let Some(raw) = run_t3(&["environment", "list", "--json"]) {
@@ -464,30 +473,15 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
         w.airports = vec![Airport::home("local", &home_name)];
     }
 
-    // Shared reachability cache updated slowly in background so fast polls never wait on offline peers.
-    let reachability = std::sync::Arc::new(std::sync::RwLock::new(HashMap::<String, bool>::new()));
-    {
-        let reach = std::sync::Arc::clone(&reachability);
-        tokio::spawn(async move {
-            loop {
-                if let Ok(map) = tokio::task::spawn_blocking(probe_environment_reachability).await {
-                    if !map.is_empty() {
-                        if let Ok(mut guard) = reach.write() {
-                            *guard = map;
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }
-        });
-    }
-
     // Channel for background poll results so polling never blocks client frames or sim ticks.
     let (poll_tx, mut poll_rx) = mpsc::channel::<(PollData, Vec<scheduled::JobEntry>)>(2);
     {
         let home_clone = home_name.clone();
-        let reach = std::sync::Arc::clone(&reachability);
         tokio::spawn(async move {
+            // Probed in the background so fast polls never wait on offline peers.
+            let reach = std::sync::Arc::new(std::sync::RwLock::new(HashMap::<String, bool>::new()));
+            // Unfinished while a probe runs and for PROBE_INTERVAL after it.
+            let mut probe: Option<tokio::task::JoinHandle<()>> = None;
             let mut cache = remote::Cache::default();
             let mut jobs = Vec::new();
             loop {
@@ -511,6 +505,24 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                     }
                 };
                 if let Ok(Some(data)) = res {
+                    if !needs_probe(&data.0.airports, &cache) {
+                        // Never fall back to an old probe if MCP stops answering.
+                        if let Ok(mut guard) = reach.write() {
+                            guard.clear();
+                        }
+                    } else if probe.as_ref().is_none_or(|p| p.is_finished()) {
+                        let reach = std::sync::Arc::clone(&reach);
+                        probe = Some(tokio::spawn(async move {
+                            if let Ok(map) = tokio::task::spawn_blocking(probe_environment_reachability).await {
+                                if !map.is_empty() {
+                                    if let Ok(mut guard) = reach.write() {
+                                        *guard = map;
+                                    }
+                                }
+                            }
+                            tokio::time::sleep(PROBE_INTERVAL).await;
+                        }));
+                    }
                     if poll_tx.send(data).await.is_err() {
                         break;
                     }
@@ -629,6 +641,29 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_is_probed_only_for_linked_devices_mcp_has_not_reported() {
+        let peer = |id: &str, online| remote::Peer {
+            environment_id: id.into(),
+            label: id.into(),
+            online,
+            ..Default::default()
+        };
+        let satellite = |id: &str| Airport::satellite(id, id, SATELLITE_SLOTS[0], true);
+        let home = Airport::home("local", "home");
+        let mut cache = remote::Cache::default();
+        assert!(!needs_probe(&[home.clone()], &cache), "nothing is linked");
+
+        let linked = [home, satellite("a"), satellite("b")];
+        assert!(needs_probe(&linked, &cache), "MCP has not answered");
+        cache.merge(vec![peer("a", true)]);
+        assert!(needs_probe(&linked, &cache), "one device is still unknown");
+        cache.merge(vec![peer("a", true), peer("b", false)]);
+        assert!(!needs_probe(&linked, &cache), "an unreachable device is still reported");
+        cache.merge(vec![]);
+        assert!(!needs_probe(&linked, &cache), "a failed poll already marks known devices offline");
+    }
 
     #[test]
     fn conversation_links_preserve_literal_path_segments() {
