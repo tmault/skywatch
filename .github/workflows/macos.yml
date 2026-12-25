@@ -19,10 +19,11 @@ on:
 permissions:
   contents: read
 
-# Only the newest commit on main, or on a pull request, needs a result.
+# A new push to a pull request replaces its older run. On main the current run
+# finishes, then the newest waiting commit runs.
 concurrency:
   group: macos-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
