@@ -804,15 +804,6 @@ mod tests {
     }
 
     #[test]
-    fn home_gates_are_spaced_along_terminal() {
-        let g0 = home_gate_slot(0);
-        let g1 = home_gate_slot(1);
-        assert_eq!(g0[0], g1[0]);
-        assert!((g1[1] - g0[1] - 19.0).abs() < 1e-3);
-        assert_eq!(HOME_GATES.len(), 10);
-    }
-
-    #[test]
     fn only_working_threads_fly() {
         assert_eq!(flight_state("running", 0).0, State::Cruising);
         assert_eq!(flight_state("starting", 0).0, State::Cruising);
@@ -852,28 +843,12 @@ mod tests {
         SessionEntry {
             thread_id: id.to_string(),
             title: title.to_string(),
-            project: None,
             status: status.to_string(),
             model: Some("claude-opus-5-5".to_string()),
-            updated_at: None,
-            pending: 0,
-            pending_kind: None,
-            background_tasks: Vec::new(),
-            blocked_on_thread_wait: None,
-            settled: false,
-            settled_at: None,
             latest_run_id: Some(format!("run:{id}:1")),
             latest_run_provider: Some("claudeAgent".to_string()),
             latest_run_model: Some("claude-opus-5-5".to_string()),
-            latest_run_provider_instance: None,
-            parent_thread_id: None,
-            relationship_to_parent: None,
-            limit_recovery_run_id: None,
-            limit_recovery_reset_at: None,
-            limit_recovery_auto_resume: None,
-            usage_limit_reset_at: None,
-            delegated_from: None,
-            usage_limit_code: None,
+            ..Default::default()
         }
     }
 

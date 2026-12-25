@@ -299,19 +299,4 @@ mod tests {
         assert!(ticks > 300);
         assert!(route.remaining().abs() < 0.01);
     }
-
-    /// `cargo test --release ground_route_bench -- --ignored --nocapture`
-    #[test]
-    #[ignore = "benchmark"]
-    fn ground_route_bench() {
-        let start = std::time::Instant::now();
-        let mut ticks = 0_u32;
-        for _ in 0..20 {
-            let mut route = arrival();
-            while !route.advance((route.speed_limit(9.0) * 0.05).max(0.01).min(route.remaining().max(0.01))).2 {
-                ticks += 1;
-            }
-        }
-        println!("ground route: {:.0} ns/tick over {ticks} ticks", start.elapsed().as_nanos() as f64 / f64::from(ticks));
-    }
 }
