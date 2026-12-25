@@ -26,8 +26,10 @@ use tokio::sync::mpsc;
 
 /// Poll interval for the thread list & subagents.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
-/// Least time between reachability probes through the T3 CLI.
+/// Least time between reachability probes through the T3 CLI. While the answer stays
+/// the same the wait doubles, up to [`PROBE_BACKOFF`].
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
+const PROBE_BACKOFF: Duration = Duration::from_secs(16 * 60);
 /// How many actively working threads to fly concurrently.
 const MAX_AIRCRAFT: usize = 6;
 /// Recently finished sub-agents linger on the wing briefly before peeling off.
@@ -122,6 +124,43 @@ fn probe_environment_reachability() -> HashMap<String, bool> {
         }
     }
     map
+}
+
+/// Reachability from the T3 CLI, probed in the background so fast polls never wait
+/// on it or on offline peers.
+#[derive(Default)]
+struct Probes {
+    known: HashMap<String, bool>,
+    running: Option<tokio::task::JoinHandle<HashMap<String, bool>>>,
+    /// When the last probe started, and the wait after it.
+    last: Option<(tokio::time::Instant, Duration)>,
+}
+
+impl Probes {
+    /// Collect a finished probe, then start another if one is needed and due.
+    async fn step(&mut self, needed: bool, start: impl FnOnce() -> tokio::task::JoinHandle<HashMap<String, bool>>) {
+        if !needed {
+            // Never fall back to an old probe if MCP stops answering.
+            self.known.clear();
+            self.running = None;
+            return;
+        }
+        if let Some(finished) = self.running.take_if(|probe| probe.is_finished()) {
+            let found = finished.await.unwrap_or_default();
+            let unchanged = found.is_empty() || found == self.known;
+            if let Some((_, wait)) = &mut self.last {
+                *wait = if unchanged { (*wait * 2).min(PROBE_BACKOFF) } else { PROBE_INTERVAL };
+            }
+            if !found.is_empty() {
+                self.known = found;
+            }
+        }
+        if self.running.is_none() && self.last.is_none_or(|(at, wait)| at.elapsed() >= wait) {
+            let wait = self.last.map_or(PROBE_INTERVAL, |(_, wait)| wait);
+            self.last = Some((tokio::time::Instant::now(), wait));
+            self.running = Some(start());
+        }
+    }
 }
 
 /// Query T3's local SQLite projection (read-only) for active or very recent
@@ -478,15 +517,12 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
     {
         let home_clone = home_name.clone();
         tokio::spawn(async move {
-            // Probed in the background so fast polls never wait on offline peers.
-            let reach = std::sync::Arc::new(std::sync::RwLock::new(HashMap::<String, bool>::new()));
-            let mut probe: Option<tokio::task::JoinHandle<()>> = None;
-            let mut probed_at: Option<tokio::time::Instant> = None;
+            let mut probes = Probes::default();
             let mut cache = remote::Cache::default();
             let mut jobs = Vec::new();
             loop {
                 let hn = home_clone.clone();
-                let snap_reach = reach.read().map(|g| g.clone()).unwrap_or_default();
+                let snap_reach = probes.known.clone();
                 let res = tokio::task::spawn_blocking(move || {
                     let data = fetch_poll_data(&hn, &snap_reach, &mut cache, &mut jobs);
                     (data, cache, jobs)
@@ -505,29 +541,8 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                     }
                 };
                 if let Ok(Some(data)) = res {
-                    if !needs_probe(&data.0.airports, &cache) {
-                        // Never fall back to an old probe if MCP stops answering.
-                        if let Some(probe) = probe.take() {
-                            probe.abort();
-                        }
-                        if let Ok(mut guard) = reach.write() {
-                            guard.clear();
-                        }
-                    } else if probe.as_ref().is_none_or(|p| p.is_finished())
-                        && probed_at.is_none_or(|at| at.elapsed() >= PROBE_INTERVAL)
-                    {
-                        probed_at = Some(tokio::time::Instant::now());
-                        let reach = std::sync::Arc::clone(&reach);
-                        probe = Some(tokio::spawn(async move {
-                            if let Ok(map) = tokio::task::spawn_blocking(probe_environment_reachability).await {
-                                if !map.is_empty() {
-                                    if let Ok(mut guard) = reach.write() {
-                                        *guard = map;
-                                    }
-                                }
-                            }
-                        }));
-                    }
+                    let needed = needs_probe(&data.0.airports, &cache);
+                    probes.step(needed, || tokio::task::spawn_blocking(probe_environment_reachability)).await;
                     if poll_tx.send(data).await.is_err() {
                         break;
                     }
@@ -668,6 +683,33 @@ mod tests {
         assert!(!needs_probe(&linked, &cache), "an unreachable device is still reported");
         cache.merge(vec![]);
         assert!(!needs_probe(&linked, &cache), "a failed poll already marks known devices offline");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probes_back_off_while_the_answer_stays_the_same() {
+        let mut probes = Probes::default();
+        let mut started = Vec::new();
+        let begin = tokio::time::Instant::now();
+        let mut online = true;
+        while begin.elapsed() < Duration::from_secs(3 * 3600) {
+            if begin.elapsed() >= Duration::from_secs(2 * 3600) {
+                online = false;
+            }
+            probes
+                .step(true, || {
+                    started.push(begin.elapsed().as_secs() / 60);
+                    tokio::spawn(async move { HashMap::from([("a".to_string(), online)]) })
+                })
+                .await;
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        assert_eq!(started[..7], [0, 1, 3, 7, 15, 31, 47], "1, 2, 4, 8, then every 16 minutes");
+        let changed = started.iter().position(|at| *at >= 120).unwrap();
+        assert_eq!(started[changed + 1] - started[changed], 1, "a change brings back the short wait");
+        assert_eq!(probes.known, HashMap::from([("a".to_string(), false)]));
+
+        probes.step(false, || panic!("MCP answered, so nothing is probed")).await;
+        assert!(probes.known.is_empty(), "MCP is the only source once it answers");
     }
 
     #[test]
