@@ -1,22 +1,32 @@
 name: macOS
 
 # Separate from CI because macOS runners can queue for many minutes, or never
-# start. Nothing in the server is specific to macOS, so this runs after merge.
+# start. Pull requests run it only when they touch something that could behave
+# differently on macOS: dependencies, platform checks or the pairing script.
+# It is optional there: a cancelled run means no runner was free.
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/macos.yml
+      - scripts/pair_t3.py
+      - server/Cargo.lock
+      - server/src/adapters/t3_store.rs
+      - server/src/platform.rs
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Only the newest commit on main needs a result.
+# Only the newest commit on main, or on a pull request, needs a result.
 concurrency:
   group: macos-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
+    name: macOS (optional)
     runs-on: macos-latest
     timeout-minutes: 15
     defaults:
