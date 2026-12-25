@@ -25,9 +25,9 @@ import { createAlertManager, classifyAircraftUrgency, isPassiveHold } from './al
 import { isReaper, reaperLabelStatus } from './reaper.js';
 import { productionRoute, routeRibbons, dedupePolylines } from './ground-route.js';
 import { batchStatic } from './batch.js';
+import { keepConnected } from './connection.js';
 import { createAirframe } from './airframe.js';
 import { cacheStaticShadows } from './shadow-cache.js';
-import { keepConnected } from './connection.js';
 import { createThemeState } from './theme-state.js';
 import { createEnvironment } from './environment.js';
 import { setupThemePicker } from './theme-picker.js';
