@@ -27,6 +27,7 @@ import { productionRoute, routeRibbons, dedupePolylines } from './ground-route.j
 import { batchStatic } from './batch.js';
 import { createAirframe } from './airframe.js';
 import { cacheStaticShadows } from './shadow-cache.js';
+import { keepConnected } from './connection.js';
 import { createThemeState } from './theme-state.js';
 import { createEnvironment } from './environment.js';
 import { setupThemePicker } from './theme-picker.js';
@@ -2014,13 +2015,6 @@ function connect() {
     statusEl.textContent = 'connected';
     statusEl.classList.remove('error');
   });
-  ws.addEventListener('close', () => {
-    statusEl.textContent = 'disconnected — reconnecting…';
-    statusEl.classList.add('error');
-    setTimeout(connect, 1500);
-  });
-  ws.addEventListener('error', () => ws.close());
-
   ws.addEventListener('message', (ev) => {
     let frame;
     try { frame = JSON.parse(ev.data); } catch { return; }
@@ -2031,6 +2025,12 @@ function connect() {
     if (frame.type !== 'snapshot' && frame.type !== 'delta') return;
     applySnapshot(frame.snapshot);
   });
+  return ws;
+}
+
+function showDisconnected() {
+  statusEl.textContent = 'disconnected — reconnecting…';
+  statusEl.classList.add('error');
 }
 
 function applySnapshot(snapshot) {
@@ -2703,5 +2703,5 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-connect();
+keepConnected(connect, showDisconnected);
 animate();
