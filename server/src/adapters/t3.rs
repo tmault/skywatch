@@ -492,6 +492,7 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>, viewer
             loop {
                 let with_tasks = polls_until_tasks == 0;
                 polls_until_tasks = if with_tasks { 4 } else { polls_until_tasks - 1 };
+                let started = tokio::time::Instant::now();
                 let hn = home_clone.clone();
                 let snap_reach = reach.read().map(|g| g.clone()).unwrap_or_default();
                 let res = tokio::task::spawn_blocking(move || {
@@ -518,7 +519,7 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>, viewer
                 } else {
                     tracing::warn!("t3 poll failed; keeping world as-is");
                 }
-                if viewers.next_poll(tokio::time::Instant::now()).await {
+                if viewers.next_poll(started, tokio::time::Instant::now()).await {
                     polls_until_tasks = 0;
                 }
             }

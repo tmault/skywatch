@@ -39,18 +39,19 @@ impl Viewers {
         Viewer(Arc::clone(self))
     }
 
-    /// Wait until the poll after the one at `last` is due. True when it follows a
-    /// quiet spell, so slow-changing data needs refreshing too. Safe to cancel and
-    /// call again with the same `last`.
-    pub async fn next_poll(&self, last: Instant) -> bool {
-        sleep_until(last + WATCHED).await;
+    /// Wait until the poll after the one that ran from `started` to `ended` is due.
+    /// Polls rest between each other, but a slow poll does not push the next idle one
+    /// back. True when it follows a quiet spell, so slow-changing data needs refreshing
+    /// too. Safe to cancel and call again with the same times.
+    pub async fn next_poll(&self, started: Instant, ended: Instant) -> bool {
+        sleep_until(ended + WATCHED).await;
         while self.count.load(Ordering::SeqCst) == 0 {
             tokio::select! {
                 _ = self.arrived.notified() => {} // may have left again already
-                _ = sleep_until(last + UNWATCHED) => break,
+                _ = sleep_until(started + UNWATCHED) => break,
             }
         }
-        last.elapsed() >= QUIET
+        ended.elapsed() >= QUIET
     }
 }
 
@@ -60,7 +61,7 @@ mod tests {
 
     /// Seconds from `last` until the next poll, and whether it follows a quiet spell.
     async fn wait(viewers: &Viewers, last: Instant) -> (u64, bool) {
-        let quiet = viewers.next_poll(last).await;
+        let quiet = viewers.next_poll(last, last).await;
         (last.elapsed().as_secs(), quiet)
     }
 
@@ -75,6 +76,18 @@ mod tests {
 
         drop(viewer);
         assert_eq!(wait(&viewers, Instant::now()).await, (60, true));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_poll_does_not_push_back_the_next_idle_one() {
+        let viewers = Viewers::default();
+        for (took, gap) in [(0, 60), (40, 20), (57, 3), (300, 3)] {
+            let started = Instant::now();
+            tokio::time::sleep(Duration::from_secs(took)).await;
+            let ended = Instant::now();
+            viewers.next_poll(started, ended).await;
+            assert_eq!(ended.elapsed().as_secs(), gap, "after a poll of {took} s");
+        }
     }
 
     #[tokio::test(start_paused = true)]

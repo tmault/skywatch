@@ -698,7 +698,7 @@ pub async fn run(
     state.refresh(&api, &world).await;
     loop {
         tokio::select! {
-            _ = viewers.next_poll(refreshed) => {
+            _ = viewers.next_poll(refreshed, refreshed) => {
                 refreshed = Instant::now();
                 state.refresh(&api, &world).await;
             }
