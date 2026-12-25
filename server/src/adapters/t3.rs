@@ -159,12 +159,13 @@ fn poll_subagents(parent_thread_ids: &HashSet<String>, now: i64) -> Vec<ChildEnt
         .collect()
 }
 
-/// Query recent active (non-deleted, non-archived, non-settled) threads across
-/// all projects from SQLite (fast), or fall back to `t3 thread list --json`.
-/// Also returns the set of recently done/archived/deleted thread IDs so any
-/// aircraft already in the world can taxi out, take off, and fly away forever.
-fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
-    let active_sql = "SELECT t.thread_id, t.title, t.updated_at,
+/// Recent top-level threads that are not settled, archived or deleted. T3's
+/// database holds every thread ever run, so this must not read them all:
+/// - The inner filter spells its expressions exactly as T3's own indexes do, which
+///   lets SQLite answer it from an index without opening each thread's payload.
+/// - A unary `+` keeps SQLite off the per-run index of `turn_items`. A long run can
+///   have over a thousand items, but few errors or tool calls still waiting.
+const ACTIVE_THREADS_SQL: &str = "SELECT t.thread_id, t.title, t.updated_at,
                p.title AS project,
                json_extract(t.payload_json, '$.modelSelection.model') AS model,
                r.run_id AS latest_run_id,
@@ -210,7 +211,7 @@ fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
                )) AS background_tasks,
                (r.status = 'running' AND EXISTS (
                    SELECT 1 FROM orchestration_v2_projection_turn_items wi
-                   WHERE wi.run_id = r.run_id AND wi.type = 'dynamic_tool'
+                   WHERE wi.thread_id = t.thread_id AND +wi.run_id = r.run_id AND wi.type = 'dynamic_tool'
                      AND wi.status IN ('pending', 'running', 'waiting')
                      AND (json_extract(wi.payload_json, '$.toolName') GLOB '*t3_thread_wait'
                           OR (json_extract(wi.payload_json, '$.toolName') GLOB '*delegate_task'
@@ -233,21 +234,27 @@ fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
                    ORDER BY (completed_at IS NULL) DESC, ordinal DESC LIMIT 1)
                LEFT JOIN orchestration_v2_projection_turn_items i ON i.turn_item_id = (
                    SELECT turn_item_id FROM orchestration_v2_projection_turn_items
-                   WHERE run_id = r.run_id AND type = 'error'
-                   ORDER BY ordinal DESC LIMIT 1)
-               WHERE t.deleted_at IS NULL \
-                 AND t.archived_at IS NULL \
-                 AND json_extract(t.payload_json, '$.archivedAt') IS NULL \
-                 AND ( \
-                   (json_extract(t.payload_json, '$.settledAt') IS NULL \
-                    AND COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') != 'settled') \
-                   OR COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') = 'unsettled' \
-                 ) \
-                 AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL \
-                      OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent') \
+                   WHERE thread_id = t.thread_id AND type = 'error' AND +run_id = r.run_id
+                   ORDER BY +ordinal DESC LIMIT 1)
+               WHERE t.thread_id IN (
+                   SELECT thread_id FROM orchestration_v2_projection_threads
+                   WHERE deleted_at IS NULL AND archived_at IS NULL
+                     AND ((CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END IS NULL
+                           AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END, '') != 'settled')
+                          OR CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END = 'unsettled')
+                     AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END, '') != 'subagent')
+                 AND json_extract(t.payload_json, '$.archivedAt') IS NULL
                ORDER BY t.updated_at DESC LIMIT 60;";
-    if let Some(entries) = t3_store::query(active_sql, None) {
-        return Some((entries, poll_done_or_archived_ids().unwrap_or_default()));
+
+/// Query recent active (non-deleted, non-archived, non-settled) threads across
+/// all projects from SQLite (fast), or fall back to `t3 thread list --json`.
+/// Also returns which threads in `seen` (every thread active in an earlier poll) are
+/// now done/archived/deleted, so any aircraft already in the world can taxi out,
+/// take off, and fly away forever.
+fn poll_threads(seen: &mut HashSet<String>) -> Option<(Vec<SessionEntry>, HashSet<String>)> {
+    if let Some(entries) = t3_store::query::<SessionEntry>(ACTIVE_THREADS_SQL, None) {
+        let done = newly_done(seen, &entries, |ids| t3_store::query(DONE_THREADS_SQL, Some(ids)));
+        return Some((entries, done));
     }
 
     let raw = run_t3(&["thread", "list", "--json"])?;
@@ -267,23 +274,39 @@ fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
             .map(|show| show.thread.pending_request_count)
             .unwrap_or(0);
     }
+    seen.extend(entries.iter().map(|e| e.thread_id.clone()));
     Some((entries, done_or_archived))
 }
 
-/// Query recently settled (marked done), archived, or deleted thread IDs from SQLite.
-fn poll_done_or_archived_ids() -> Option<HashSet<String>> {
-    let sql = "SELECT t.thread_id \
-               FROM orchestration_v2_projection_threads t \
-               WHERE t.deleted_at IS NOT NULL \
-                  OR t.archived_at IS NOT NULL \
-                  OR json_extract(t.payload_json, '$.archivedAt') IS NOT NULL \
-                  OR (COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') != 'unsettled' \
-                      AND (json_extract(t.payload_json, '$.settledAt') IS NOT NULL \
-                           OR COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') = 'settled')) \
-               ORDER BY COALESCE(t.deleted_at, t.archived_at, json_extract(t.payload_json, '$.archivedAt'), json_extract(t.payload_json, '$.settledAt'), t.updated_at) DESC \
-               LIMIT 200;";
-    let rows: Vec<ThreadIdRow> = t3_store::query(sql, None)?;
-    Some(rows.into_iter().map(|r| r.thread_id).collect())
+/// Which of the thread IDs in `?1` are settled (marked done), archived or deleted.
+const DONE_THREADS_SQL: &str = "SELECT t.thread_id
+               FROM orchestration_v2_projection_threads t
+               WHERE t.thread_id IN (SELECT value FROM json_each(?1))
+                 AND (t.deleted_at IS NOT NULL
+                  OR t.archived_at IS NOT NULL
+                  OR json_extract(t.payload_json, '$.archivedAt') IS NOT NULL
+                  OR (COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') != 'unsettled'
+                      AND (json_extract(t.payload_json, '$.settledAt') IS NOT NULL
+                           OR COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') = 'settled')));";
+
+/// Threads that were active in an earlier poll and are done now. Only those can own
+/// an aircraft that has to depart, so the rest of T3's history is never looked at.
+fn newly_done(
+    seen: &mut HashSet<String>,
+    active: &[SessionEntry],
+    query: impl FnOnce(&str) -> Option<Vec<ThreadIdRow>>,
+) -> HashSet<String> {
+    let active: HashSet<&str> = active.iter().map(|e| e.thread_id.as_str()).collect();
+    // Sorted so the same threads are recognised as the same query next poll.
+    let mut gone: Vec<&str> = seen.iter().map(String::as_str).filter(|id| !active.contains(id)).collect();
+    gone.sort_unstable();
+    let done = if gone.is_empty() {
+        None
+    } else {
+        query(&serde_json::to_string(&gone).expect("strings serialize"))
+    };
+    seen.extend(active.into_iter().map(str::to_owned));
+    done.unwrap_or_default().into_iter().map(|r| r.thread_id).collect()
 }
 
 /// All external data collected outside the world mutex so I/O never stalls the
@@ -375,7 +398,7 @@ fn fetch_poll_data(
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty());
     let mut airports = discover_airports_fast(home_name, reachability);
-    let local_poll = poll_threads();
+    let local_poll = poll_threads(&mut cache.seen);
     if let Some(home) = airports.first_mut() {
         home.online = local_poll.is_some();
     }
@@ -629,6 +652,120 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A database with T3's tables, the index the thread query relies on, and one
+    /// thread per `(id, columns, payload)`.
+    fn thread_db(threads: &[(&str, &str, &str)]) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let json = |path: &str| format!("CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '{path}') END");
+        db.execute_batch(&format!(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
+               updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+             CREATE INDEX settled ON orchestration_v2_projection_threads(project_id, deleted_at, archived_at, thread_id, {}, {}, {});
+             CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER,
+               status TEXT, provider TEXT, completed_at TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, kind TEXT, resolved_at TEXT, created_at TEXT);
+             CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_thread_id TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT,
+               ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT);
+             CREATE INDEX items_run ON orchestration_v2_projection_turn_items(run_id, ordinal);
+             CREATE INDEX items_thread ON orchestration_v2_projection_turn_items(thread_id, ordinal);
+             CREATE INDEX items_type ON orchestration_v2_projection_turn_items(thread_id, type, status);",
+            json("$.lineage.relationshipToParent"), json("$.settledOverride"), json("$.settledAt"),
+        ))
+        .unwrap();
+        for (id, column, payload) in threads {
+            db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p', ?1, ?1, NULL, NULL, ?2)", [id, payload]).unwrap();
+            if !column.is_empty() {
+                db.execute(&format!("UPDATE orchestration_v2_projection_threads SET {column} = 'x' WHERE thread_id = ?1"), [id]).unwrap();
+            }
+        }
+        db
+    }
+
+    fn ids(db: &rusqlite::Connection, sql: &str, param: Option<&str>) -> Vec<String> {
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map(rusqlite::params_from_iter(param), |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn every_top_level_thread_is_either_active_or_done() {
+        let db = thread_db(&[
+            ("a-plain", "", "{}"),
+            ("b-reopened", "", r#"{"settledAt":"x","settledOverride":"unsettled"}"#),
+            ("c-fork", "", r#"{"lineage":{"relationshipToParent":"fork"}}"#),
+            ("d-settled", "", r#"{"settledAt":"x"}"#),
+            ("e-marked-done", "", r#"{"settledOverride":"settled"}"#),
+            ("f-archived", "archived_at", "{}"),
+            ("g-archived-in-payload", "", r#"{"archivedAt":"x"}"#),
+            ("h-deleted", "deleted_at", "{}"),
+            ("i-subagent", "", r#"{"lineage":{"relationshipToParent":"subagent"}}"#),
+        ]);
+        let active = ids(&db, ACTIVE_THREADS_SQL, None);
+        assert_eq!(active, ["c-fork", "b-reopened", "a-plain"], "newest first");
+        let all = serde_json::to_string(&ids(&db, "SELECT thread_id FROM orchestration_v2_projection_threads", None)).unwrap();
+        let mut done = ids(&db, DONE_THREADS_SQL, Some(&all));
+        done.sort();
+        assert_eq!(done, ["d-settled", "e-marked-done", "f-archived", "g-archived-in-payload", "h-deleted"]);
+        assert_eq!(ids(&db, DONE_THREADS_SQL, Some(r#"["a-plain","d-settled"]"#)), ["d-settled"], "only the threads asked about");
+    }
+
+    #[test]
+    fn only_the_latest_run_reports_its_error_and_wait() {
+        let db = thread_db(&[("t", "", "{}")]);
+        db.execute_batch(
+            r#"INSERT INTO orchestration_v2_projection_runs VALUES
+                 ('old', 't', 1, 'failed', 'x', 'x', '{}'), ('new', 't', 2, 'running', 'x', NULL, '{}');
+               INSERT INTO orchestration_v2_projection_turn_items VALUES
+                 ('1', 't', 'old', 1, 'error', 'failed', '{"failure":{"class":"usage_limit","code":"old"}}'),
+                 ('2', 't', 'old', 2, 'dynamic_tool', 'running', '{"toolName":"t3_thread_wait"}');"#,
+        )
+        .unwrap();
+        let read = || -> (Option<String>, bool) {
+            db.query_row(ACTIVE_THREADS_SQL, [], |row| Ok((row.get("usage_limit_code")?, row.get("blocked_on_thread_wait")?))).unwrap()
+        };
+        assert_eq!(read(), (None, false), "an earlier run's error and wait are over");
+        db.execute_batch(
+            r#"INSERT INTO orchestration_v2_projection_turn_items VALUES
+                 ('3', 't', 'new', 3, 'error', 'failed', '{"failure":{"class":"usage_limit","code":"first"}}'),
+                 ('4', 't', 'new', 4, 'error', 'failed', '{"failure":{"class":"usage_limit","code":"last"}}'),
+                 ('5', 't', 'new', 5, 'dynamic_tool', 'running', '{"toolName":"mcp__t3-code__t3_thread_wait"}');"#,
+        )
+        .unwrap();
+        assert_eq!(read(), (Some("last".into()), true));
+    }
+
+    #[test]
+    fn the_thread_query_opens_only_the_payloads_and_items_it_needs() {
+        let db = thread_db(&[]);
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {ACTIVE_THREADS_SQL}")).unwrap();
+        let plan: Vec<String> = stmt.query_map([], |row| row.get(3)).unwrap().map(Result::unwrap).collect();
+        let uses = |part: &str| plan.iter().any(|step| step.contains(part));
+        assert!(uses("USING COVERING INDEX settled"), "{plan:#?}");
+        assert!(!uses("items_run"), "a long run must not be walked: {plan:#?}");
+        assert!(!uses("SCAN t "), "{plan:#?}");
+    }
+
+    #[test]
+    fn departures_are_looked_up_only_for_threads_seen_before() {
+        let entries = |ids: &[&str]| ids.iter().map(|id| make_entry(id, id, "idle")).collect::<Vec<_>>();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut seen = HashSet::new();
+        let mut poll = |active: &[&str]| {
+            newly_done(&mut seen, &entries(active), |ids| {
+                asked.borrow_mut().push(ids.to_owned());
+                Some(vec![ThreadIdRow { thread_id: "b".into() }])
+            })
+        };
+        assert!(poll(&["b", "a"]).is_empty());
+        assert!(poll(&["a", "b"]).is_empty());
+        assert!(asked.borrow().is_empty(), "nothing is asked while everything stays active");
+        assert_eq!(poll(&["a"]), HashSet::from(["b".to_string()]));
+        assert_eq!(poll(&["c"]), HashSet::from(["b".to_string()]));
+        assert_eq!(*asked.borrow(), [r#"["b"]"#, r#"["a","b"]"#]);
+    }
 
     #[test]
     fn conversation_links_preserve_literal_path_segments() {
