@@ -12,7 +12,7 @@ use tokio::time::{sleep_until, Instant};
 const WATCHED: Duration = Duration::from_secs(3);
 /// Gap between polls while nobody is. Stays inside the window in which a
 /// scheduled job still counts as due, so Reapers keep to their schedule.
-const UNWATCHED: Duration = Duration::from_secs(60);
+pub const UNWATCHED: Duration = Duration::from_secs(60);
 /// A gap this long leaves data that is not read on every poll out of date.
 const QUIET: Duration = Duration::from_secs(15);
 

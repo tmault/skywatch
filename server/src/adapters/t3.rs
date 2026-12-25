@@ -16,7 +16,7 @@ use crate::world::wrap_centered;
 #[cfg(test)]
 use crate::world::{Aircraft, Kind, ModelClass, State, World, HOME_GATES, RUNWAY_THRESHOLD};
 use crate::world::{Airport, SATELLITE_SLOTS};
-use crate::viewers::Viewers;
+use crate::viewers::{Viewers, UNWATCHED};
 use crate::ws::{ClientFrame, SharedWorld};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -441,6 +441,27 @@ fn fetch_poll_data(
     ))
 }
 
+/// Decides which polls also list linked devices' scheduled tasks. They change slowly
+/// and cost one MCP call per project; the cache keeps them between listings.
+#[derive(Default)]
+struct TaskRefresh {
+    listed: Option<tokio::time::Instant>,
+    polls_since: u32,
+}
+impl TaskRefresh {
+    /// Whether the poll starting at `now` should list them: every fifth poll, after a
+    /// `quiet` spell, and whenever the last listing began a whole idle gap ago. The
+    /// last rule covers idle polls so slow that little of the gap was spent waiting.
+    fn due(&mut self, now: tokio::time::Instant, quiet: bool) -> bool {
+        self.polls_since += 1;
+        let due = quiet || self.polls_since >= 5 || self.listed.is_none_or(|last| now - last >= UNWATCHED);
+        if due {
+            *self = Self { listed: Some(now), polls_since: 0 };
+        }
+        due
+    }
+}
+
 /// Move an already-placed ground aircraft to its newly assigned slot by
 /// taxiing it along the painted routes — a poll must never copy its
 /// coordinates (that is how queued planes used to teleport).
@@ -485,14 +506,11 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>, viewer
         tokio::spawn(async move {
             let mut cache = remote::Cache::default();
             let mut jobs = Vec::new();
-            // Linked devices' scheduled tasks change slowly and cost one MCP call per
-            // project, so they ride along on every fifth poll and after a quiet spell;
-            // the cache keeps them between.
-            let mut polls_until_tasks = 0;
+            let mut tasks = TaskRefresh::default();
+            let mut quiet = false;
             loop {
-                let with_tasks = polls_until_tasks == 0;
-                polls_until_tasks = if with_tasks { 4 } else { polls_until_tasks - 1 };
                 let started = tokio::time::Instant::now();
+                let with_tasks = tasks.due(started, quiet);
                 let hn = home_clone.clone();
                 let snap_reach = reach.read().map(|g| g.clone()).unwrap_or_default();
                 let res = tokio::task::spawn_blocking(move || {
@@ -519,9 +537,7 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>, viewer
                 } else {
                     tracing::warn!("t3 poll failed; keeping world as-is");
                 }
-                if viewers.next_poll(started, tokio::time::Instant::now()).await {
-                    polls_until_tasks = 0;
-                }
+                quiet = viewers.next_poll(started, tokio::time::Instant::now()).await;
             }
         });
     }
@@ -633,6 +649,35 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>, viewer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which of `polls` consecutive polls, each taking `secs`, list scheduled tasks.
+    async fn polls_with_tasks(viewers: &Viewers, secs: u64, polls: usize) -> Vec<bool> {
+        let mut tasks = TaskRefresh::default();
+        let (mut quiet, mut listed) = (false, Vec::new());
+        for _ in 0..polls {
+            let started = tokio::time::Instant::now();
+            listed.push(tasks.due(started, quiet));
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            quiet = viewers.next_poll(started, tokio::time::Instant::now()).await;
+        }
+        listed
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_idle_poll_lists_scheduled_tasks_however_slow_the_last_one_was() {
+        for secs in [0, 44, 46, 49, 57, 59, 70] {
+            assert_eq!(polls_with_tasks(&Viewers::default(), secs, 4).await, [true; 4], "polls of {secs} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watched_polls_list_scheduled_tasks_every_fifth_time() {
+        let viewers = Arc::new(Viewers::default());
+        let _viewer = viewers.join();
+        let every_fifth = [true, false, false, false, false, true, false];
+        assert_eq!(polls_with_tasks(&viewers, 0, 7).await, every_fifth);
+        assert_eq!(polls_with_tasks(&viewers, 8, 7).await, every_fifth, "slow polls are not made slower");
+    }
 
     #[test]
     fn conversation_links_preserve_literal_path_segments() {
