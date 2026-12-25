@@ -1,0 +1,33 @@
+name: macOS
+
+# Separate from CI because macOS runners can queue for many minutes, or never
+# start. Nothing in the server is specific to macOS, so this runs after merge.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Only the newest commit on main needs a result.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      # The runner image already includes stable Rust.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - run: cargo test --locked
+      - name: Compile Python helpers
+        run: python -m py_compile ../scripts/pair_t3.py
