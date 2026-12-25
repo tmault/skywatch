@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+use crate::patch::PatchFeed;
 use crate::world::{State as AircraftState, World, WorldSnapshot};
 
 /// Shared world state behind an async mutex.
@@ -57,8 +58,12 @@ enum ClientMsg {
 pub struct HubState {
     pub world: SharedWorld,
     pub demo: bool,
-    /// Broadcast channel of delta frames; the sim ticker publishes here.
+    /// Full `delta` frames for plain `/ws` clients; the sim ticker publishes here.
     pub deltas: broadcast::Sender<String>,
+    /// `patch` frames for `/ws?patch=1` clients.
+    pub patches: Arc<PatchFeed>,
+    /// Command results from the adapters, for every client.
+    pub results: broadcast::Sender<String>,
     /// mpsc channel consumed by the adapter layer (Task 4).
     pub adapter_tx: AdapterTx,
 }
@@ -74,11 +79,17 @@ fn frame_json(kind: &'static str, snapshot: WorldSnapshot<'_>) -> String {
     serde_json::to_string(&Frame { kind, snapshot }).expect("snapshots always serialize")
 }
 
-/// Advance the world one step. Returns the delta frame to broadcast, or `None`
-/// when no client is connected to receive one.
-pub async fn tick(world: &SharedWorld, deltas: &broadcast::Sender<String>, dt: f32) -> Option<String> {
+/// Advance the world one step and publish its patch. Returns the full delta frame
+/// to broadcast, or `None` when no client is connected to receive one.
+pub async fn tick(
+    world: &SharedWorld,
+    deltas: &broadcast::Sender<String>,
+    patches: &PatchFeed,
+    dt: f32,
+) -> Option<String> {
     let mut world = world.lock().await;
     world.tick(dt);
+    patches.publish(world.snapshot());
     (deltas.receiver_count() > 0).then(|| frame_json("delta", world.snapshot()))
 }
 
@@ -131,20 +142,39 @@ async fn handle_frame(state: &HubState, frame: ClientFrame) {
     }
 }
 
-pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<HubState>) -> Response {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+#[derive(Deserialize)]
+pub struct Options {
+    /// `?patch=1`: send changes after the first snapshot instead of full frames.
+    patch: Option<String>,
 }
 
-async fn handle_socket(socket: WebSocket, state: HubState) {
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    Query(options): Query<Options>,
+    State(state): State<HubState>,
+) -> Response {
+    let patch = options.patch.as_deref() == Some("1");
+    ws.on_upgrade(move |socket| handle_socket(socket, state, patch))
+}
+
+/// A full snapshot frame and the receiver for every frame after it.
+async fn subscribe(state: &HubState, patch: bool) -> (String, broadcast::Receiver<String>) {
+    // Subscribe under the lock so no tick falls between the snapshot and the rest.
+    let world = state.world.lock().await;
+    if patch {
+        state.patches.subscribe(world.snapshot())
+    } else {
+        (frame_json("snapshot", world.snapshot()), state.deltas.subscribe())
+    }
+}
+
+async fn handle_socket(socket: WebSocket, state: HubState, patch: bool) {
     let (mut tx, mut rx) = socket.split();
     tracing::info!("ws client connected");
 
+    let mut results = state.results.subscribe();
     // First frame: full snapshot of the current world.
-    let (first, mut delta_rx) = {
-        let world = state.world.lock().await;
-        // Subscribe under the lock so no tick falls between the snapshot and the deltas.
-        (frame_json("snapshot", world.snapshot()), state.deltas.subscribe())
-    };
+    let (first, mut frames) = subscribe(&state, patch).await;
     if tx.send(Message::Text(first)).await.is_err() {
         return;
     }
@@ -176,17 +206,28 @@ async fn handle_socket(socket: WebSocket, state: HubState) {
                     }
                 }
             }
-            delta = delta_rx.recv() => {
-                match delta {
-                    Ok(frame) => {
-                        if tx.send(Message::Text(frame)).await.is_err() {
-                            break;
-                        }
-                    }
+            frame = frames.recv() => {
+                let frame = match frame {
+                    Ok(frame) => frame,
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(lagged = n, "ws client lagging behind deltas");
+                        tracing::warn!(lagged = n, "ws client lagging behind");
+                        if !patch {
+                            continue; // the next full frame catches up
+                        }
+                        // A missed patch cannot be skipped: start over from a snapshot.
+                        let (snapshot, fresh) = subscribe(&state, patch).await;
+                        frames = fresh;
+                        snapshot
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if tx.send(Message::Text(frame)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(result) = results.recv() => {
+                if tx.send(Message::Text(result)).await.is_err() {
+                    break;
                 }
             }
         }
@@ -205,11 +246,12 @@ mod tests {
         world.lock().await.add(Aircraft::new("SKY1", Kind::Agent));
         let (deltas, receiver) = broadcast::channel(8);
         drop(receiver);
-        assert!(tick(&world, &deltas, 0.05).await.is_none());
+        let patches = PatchFeed::new(8);
+        assert!(tick(&world, &deltas, &patches, 0.05).await.is_none());
         assert!((world.lock().await.snapshot().sim_time - 0.05).abs() < 1e-6);
 
         let _client = deltas.subscribe();
-        let frame = tick(&world, &deltas, 0.05).await.unwrap();
+        let frame = tick(&world, &deltas, &patches, 0.05).await.unwrap();
         let frame: serde_json::Value = serde_json::from_str(&frame).unwrap();
         assert_eq!(frame["type"], "delta");
         assert_eq!(frame["snapshot"]["aircraft"][0]["callsign"], "SKY1");
@@ -231,6 +273,8 @@ mod tests {
             demo: false,
             world: Arc::clone(&world),
             deltas,
+            patches: Arc::new(PatchFeed::new(8)),
+            results: broadcast::channel(8).0,
             adapter_tx,
         };
         handle_frame(
@@ -272,6 +316,8 @@ mod tests {
             demo: true,
             world: Arc::clone(&world),
             deltas,
+            patches: Arc::new(PatchFeed::new(8)),
+            results: broadcast::channel(8).0,
             adapter_tx,
         };
 
@@ -309,6 +355,8 @@ mod tests {
             world: world.clone(),
             demo: false,
             deltas,
+            patches: Arc::new(PatchFeed::new(8)),
+            results: broadcast::channel(8).0,
             adapter_tx,
         };
         handle_frame(
@@ -336,6 +384,8 @@ mod tests {
             demo: true,
             world: Arc::clone(&world),
             deltas,
+            patches: Arc::new(PatchFeed::new(8)),
+            results: broadcast::channel(8).0,
             adapter_tx,
         };
 
