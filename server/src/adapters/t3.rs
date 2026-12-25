@@ -507,6 +507,9 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                 if let Ok(Some(data)) = res {
                     if !needs_probe(&data.0.airports, &cache) {
                         // Never fall back to an old probe if MCP stops answering.
+                        if let Some(probe) = probe.take() {
+                            probe.abort();
+                        }
                         if let Ok(mut guard) = reach.write() {
                             guard.clear();
                         }
