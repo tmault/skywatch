@@ -37,6 +37,10 @@ impl Cache {
             }
             self.peers.insert(update.environment_id.clone(), update);
         }
+        self.known()
+    }
+    /// Every peer as last reported.
+    pub fn known(&self) -> Vec<Peer> {
         self.peers.values().cloned().collect()
     }
 }

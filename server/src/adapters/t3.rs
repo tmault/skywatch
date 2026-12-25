@@ -26,6 +26,8 @@ use tokio::sync::mpsc;
 
 /// Poll interval for the thread list & subagents.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// How long a poll waits for linked devices before showing what it has.
+const PEER_PATIENCE: Duration = Duration::from_secs(1);
 /// How many actively working threads to fly concurrently.
 const MAX_AIRCRAFT: usize = 6;
 /// Recently finished sub-agents linger on the wing briefly before peeling off.
@@ -361,6 +363,31 @@ fn extract_peer_threads(
     (entries, done_or_archived, subagents)
 }
 
+type PeerTask = tokio::task::JoinHandle<Option<Vec<remote::Peer>>>;
+
+/// A poll of the linked devices that may outlast several local polls, so a device
+/// that hangs cannot hold back the others.
+#[derive(Default)]
+struct PeerPoll {
+    running: Option<PeerTask>,
+    answered: bool,
+}
+impl PeerPoll {
+    /// Continue the running poll or `start` one, then return the peers to show: fresh
+    /// ones, or the last known ones if it needs longer. The first poll is waited for
+    /// in full, so existing remote threads are placed rather than flown in.
+    async fn next(&mut self, cache: &mut remote::Cache, start: impl FnOnce() -> PeerTask) -> Vec<remote::Peer> {
+        let poll = self.running.get_or_insert_with(start);
+        let patience = if self.answered { PEER_PATIENCE } else { Duration::MAX };
+        let Ok(result) = tokio::time::timeout(patience, poll).await else {
+            return cache.known();
+        };
+        self.running = None;
+        self.answered = true;
+        cache.merge(result.ok().flatten().unwrap_or_default())
+    }
+}
+
 /// Partition top-level threads into airborne, taxiway-ready, and gate-parked
 /// pools respecting each airport's physical ground capacity.
 /// Fetch airports, threads, pending-request counts, and sub-agents off-lock.
@@ -368,6 +395,7 @@ fn fetch_poll_data(
     home_name: &str,
     reachability: &HashMap<String, bool>,
     cache: &mut remote::Cache,
+    peer_poll: &mut PeerPoll,
     last_local_jobs: &mut Vec<scheduled::JobEntry>,
 ) -> Option<(PollData, Vec<scheduled::JobEntry>)> {
     let local_environment_id = state_dir()
@@ -405,19 +433,21 @@ fn fetch_poll_data(
     // Linked devices' scheduled tasks change slowly and cost one MCP call per
     // project, so they ride along on every fifth poll; the cache keeps them between.
     static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let with_tasks = POLLS
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .is_multiple_of(5);
-    let updates = tokio::runtime::Handle::current()
-        .block_on(t3_mcp::poll(with_tasks))
-        .unwrap_or_default();
+    let runtime = tokio::runtime::Handle::current();
+    let peers = runtime.block_on(peer_poll.next(cache, || {
+        let with_tasks = POLLS
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .is_multiple_of(5);
+        let runtime = runtime.clone();
+        tokio::task::spawn_blocking(move || runtime.block_on(t3_mcp::poll(with_tasks)))
+    }));
     // Scheduled jobs: a failed local read keeps the last known jobs.
     if let Some(local_jobs) = scheduled::poll_local_tasks() {
         *last_local_jobs = local_jobs;
     }
     let mut jobs = last_local_jobs.clone();
     jobs.extend(scheduled::poll_os_jobs());
-    for peer in cache.merge(updates) {
+    for peer in peers {
         if let Some(ap) = airports.iter_mut().find(|a| a.id == peer.environment_id) {
             ap.online = peer.online;
         }
@@ -489,23 +519,26 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
         let reach = std::sync::Arc::clone(&reachability);
         tokio::spawn(async move {
             let mut cache = remote::Cache::default();
+            let mut peer_poll = PeerPoll::default();
             let mut jobs = Vec::new();
             loop {
                 let hn = home_clone.clone();
                 let snap_reach = reach.read().map(|g| g.clone()).unwrap_or_default();
                 let res = tokio::task::spawn_blocking(move || {
-                    let data = fetch_poll_data(&hn, &snap_reach, &mut cache, &mut jobs);
-                    (data, cache, jobs)
+                    let data = fetch_poll_data(&hn, &snap_reach, &mut cache, &mut peer_poll, &mut jobs);
+                    (data, cache, peer_poll, jobs)
                 })
                 .await;
                 let res = match res {
-                    Ok((data, next_cache, next_jobs)) => {
+                    Ok((data, next_cache, next_peer_poll, next_jobs)) => {
                         cache = next_cache;
+                        peer_poll = next_peer_poll;
                         jobs = next_jobs;
                         Ok(data)
                     }
                     Err(e) => {
                         cache = remote::Cache::default();
+                        peer_poll = PeerPoll::default();
                         jobs = Vec::new();
                         Err(e)
                     }
@@ -629,6 +662,30 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_device_poll_is_waited_for_only_the_first_time() {
+        let answer = |millis, online| {
+            move || {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(millis)).await;
+                    Some(vec![remote::Peer { environment_id: "a".into(), online, threads: Some(vec![]), ..Default::default() }])
+                })
+            }
+        };
+        let mut cache = remote::Cache::default();
+        let mut poll = PeerPoll::default();
+        let started = tokio::time::Instant::now();
+        assert!(poll.next(&mut cache, answer(8000, true)).await[0].online);
+        assert_eq!(started.elapsed().as_secs(), 8, "the first answer is complete");
+
+        for waited in [9, 10] {
+            assert!(poll.next(&mut cache, answer(2500, false)).await[0].online, "last known state");
+            assert_eq!(started.elapsed().as_secs(), waited);
+        }
+        assert!(!poll.next(&mut cache, answer(99_000, true)).await[0].online, "the same poll finishes");
+        assert!(poll.next(&mut cache, answer(0, true)).await[0].online, "and the next one starts");
+    }
 
     #[test]
     fn conversation_links_preserve_literal_path_segments() {
