@@ -17,8 +17,10 @@ pub struct Peer {
 pub struct Cache {
     peers: BTreeMap<String, Peer>,
     pub local: Option<Value>,
-    /// Local threads that were active in an earlier poll and not yet reported done.
+    /// Local threads that may own an aircraft: active in the last poll, or still landing.
     pub seen: HashSet<String>,
+    /// Threads whose aircraft was landing when this poll began.
+    pub landing: HashSet<String>,
 }
 impl Cache {
     pub fn merge(&mut self, updates: Vec<Peer>) -> Vec<Peer> {

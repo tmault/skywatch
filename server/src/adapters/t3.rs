@@ -248,12 +248,12 @@ const ACTIVE_THREADS_SQL: &str = "SELECT t.thread_id, t.title, t.updated_at,
 
 /// Query recent active (non-deleted, non-archived, non-settled) threads across
 /// all projects from SQLite (fast), or fall back to `t3 thread list --json`.
-/// Also returns which threads in `seen` (those active in an earlier poll) are
-/// now done/archived/deleted, so any aircraft already in the world can taxi out,
+/// Also returns which threads in `seen` (see [`newly_done`]) are now
+/// done/archived/deleted, so any aircraft already in the world can taxi out,
 /// take off, and fly away forever.
-fn poll_threads(seen: &mut HashSet<String>) -> Option<(Vec<SessionEntry>, HashSet<String>)> {
+fn poll_threads(remote::Cache { seen, landing, .. }: &mut remote::Cache) -> Option<(Vec<SessionEntry>, HashSet<String>)> {
     if let Some(entries) = t3_store::query::<SessionEntry>(ACTIVE_THREADS_SQL, None) {
-        let done = newly_done(seen, &entries, |ids| t3_store::query(DONE_THREADS_SQL, Some(ids)));
+        let done = newly_done(seen, landing, &entries, |ids| t3_store::query(DONE_THREADS_SQL, Some(ids)));
         return Some((entries, done));
     }
 
@@ -274,6 +274,7 @@ fn poll_threads(seen: &mut HashSet<String>) -> Option<(Vec<SessionEntry>, HashSe
             .map(|show| show.thread.pending_request_count)
             .unwrap_or(0);
     }
+    seen.retain(|id| landing.contains(id));
     seen.extend(entries.iter().map(|e| e.thread_id.clone()));
     Some((entries, done_or_archived))
 }
@@ -289,11 +290,13 @@ const DONE_THREADS_SQL: &str = "SELECT t.thread_id
                       AND (json_extract(t.payload_json, '$.settledAt') IS NOT NULL
                            OR COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') = 'settled')));";
 
-/// Threads that were active in an earlier poll and are done now. Only those can own
-/// an aircraft that has to depart, so the rest of T3's history is never looked at.
-/// Each is reported once, then forgotten unless it becomes active again.
+/// Threads in `seen` that are done now. Only threads active in the last poll, or whose
+/// aircraft is still `landing`, can own one that has to depart: any other aircraft goes
+/// as soon as its thread leaves the list. `seen` keeps just those, so it stays small
+/// and the rest of T3's history is never looked at.
 fn newly_done(
     seen: &mut HashSet<String>,
+    landing: &HashSet<String>,
     active: &[SessionEntry],
     query: impl FnOnce(&str) -> Option<Vec<ThreadIdRow>>,
 ) -> HashSet<String> {
@@ -306,9 +309,9 @@ fn newly_done(
     } else {
         query(&serde_json::to_string(&gone).expect("strings serialize"))
     };
-    seen.extend(active.into_iter().map(str::to_owned));
     let done: HashSet<String> = done.unwrap_or_default().into_iter().map(|r| r.thread_id).collect();
-    seen.retain(|id| !done.contains(id));
+    seen.retain(|id| landing.contains(id) && !done.contains(id));
+    seen.extend(active.into_iter().map(str::to_owned));
     done
 }
 
@@ -401,7 +404,7 @@ fn fetch_poll_data(
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty());
     let mut airports = discover_airports_fast(home_name, reachability);
-    let local_poll = poll_threads(&mut cache.seen);
+    let local_poll = poll_threads(cache);
     if let Some(home) = airports.first_mut() {
         home.online = local_poll.is_some();
     }
@@ -510,6 +513,8 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
 
     // Channel for background poll results so polling never blocks client frames or sim ticks.
     let (poll_tx, mut poll_rx) = mpsc::channel::<(PollData, Vec<scheduled::JobEntry>)>(2);
+    // Threads whose aircraft is landing, for the poller.
+    let (landing_tx, landing) = tokio::sync::watch::channel(HashSet::new());
     {
         let home_clone = home_name.clone();
         let reach = std::sync::Arc::clone(&reachability);
@@ -517,6 +522,7 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
             let mut cache = remote::Cache::default();
             let mut jobs = Vec::new();
             loop {
+                cache.landing = landing.borrow().clone();
                 let hn = home_clone.clone();
                 let snap_reach = reach.read().map(|g| g.clone()).unwrap_or_default();
                 let res = tokio::task::spawn_blocking(move || {
@@ -563,6 +569,7 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                     &mut wingmen,
                     &mut runway,
                 );
+                landing_tx.send_replace(runway.arrivals.keys().cloned().collect());
                 scheduled::apply_jobs(&mut w, &home_name, local_environment.as_deref(), jobs, &mut reapers, unix_now());
                 for (cs, what) in &events {
                     tracing::info!(callsign = cs, what, "t3 aircraft update");
@@ -757,7 +764,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let mut seen = HashSet::new();
         let mut poll = |active: &[&str]| {
-            newly_done(&mut seen, &entries(active), |ids| {
+            newly_done(&mut seen, &HashSet::new(), &entries(active), |ids| {
                 asked.borrow_mut().push(ids.to_owned());
                 ids.contains('b').then(|| vec![ThreadIdRow { thread_id: "b".into() }])
             })
@@ -769,7 +776,24 @@ mod tests {
         assert!(poll(&["c"]).is_empty(), "a departure is reported once");
         assert!(poll(&["b", "c"]).is_empty(), "reopened");
         assert_eq!(poll(&["c"]), HashSet::from(["b".to_string()]), "and done again");
-        assert_eq!(*asked.borrow(), [r#"["b"]"#, r#"["a"]"#, r#"["a"]"#, r#"["a","b"]"#]);
+        assert_eq!(*asked.borrow(), [r#"["b"]"#, r#"["a"]"#, r#"["b"]"#]);
+    }
+
+    #[test]
+    fn unfinished_threads_that_leave_the_list_are_forgotten_unless_landing() {
+        let landing = HashSet::from(["batch 0, thread 3".to_string()]);
+        let mut seen = HashSet::new();
+        for batch in 0..31 {
+            let active: Vec<_> = (0..60).map(|i| make_entry(&format!("batch {batch}, thread {i}"), "t", "idle")).collect();
+            let done = newly_done(&mut seen, &landing, &active, |ids| {
+                let asked: Vec<String> = serde_json::from_str(ids).unwrap();
+                assert!(asked.len() <= 61, "{} threads looked up", asked.len());
+                assert!(asked.contains(&"batch 0, thread 3".to_string()), "its aircraft can still depart");
+                Some(vec![])
+            });
+            assert!(done.is_empty());
+        }
+        assert_eq!(seen.len(), 61);
     }
 
     #[test]
