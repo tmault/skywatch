@@ -28,9 +28,6 @@ use tokio::sync::mpsc;
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// How long a poll waits for linked devices before showing what it has.
 const PEER_PATIENCE: Duration = Duration::from_secs(1);
-/// Longest poll of the linked devices. Each request times out on its own, but a device
-/// that keeps answering slowly could otherwise look online on old data for good.
-const PEER_LIMIT: Duration = Duration::from_secs(60);
 /// How many actively working threads to fly concurrently.
 const MAX_AIRCRAFT: usize = 6;
 /// Recently finished sub-agents linger on the wing briefly before peeling off.
@@ -368,11 +365,6 @@ fn extract_peer_threads(
 
 type PeerTask = tokio::task::JoinHandle<Option<Vec<remote::Peer>>>;
 
-/// `poll`, failing after [`PEER_LIMIT`].
-async fn limited<T>(poll: impl std::future::Future<Output = Option<T>>) -> Option<T> {
-    tokio::time::timeout(PEER_LIMIT, poll).await.ok().flatten()
-}
-
 /// A poll of the linked devices that may outlast several local polls, so a device
 /// that hangs cannot hold back the others.
 #[derive(Default)]
@@ -447,7 +439,7 @@ fn fetch_poll_data(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .is_multiple_of(5);
         let runtime = runtime.clone();
-        tokio::task::spawn_blocking(move || runtime.block_on(limited(t3_mcp::poll(with_tasks))))
+        tokio::task::spawn_blocking(move || runtime.block_on(t3_mcp::poll(with_tasks)))
     }));
     // Scheduled jobs: a failed local read keeps the last known jobs.
     if let Some(local_jobs) = scheduled::poll_local_tasks() {
@@ -695,24 +687,15 @@ mod tests {
         assert!(poll.next(&mut cache, answer(0, true)).await[0].online, "and the next one starts");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_device_poll_that_never_ends_goes_offline_and_keeps_its_threads() {
+    #[tokio::test]
+    async fn a_crashed_device_poll_counts_as_a_failed_one() {
         let mut cache = remote::Cache::default();
         let mut poll = PeerPoll::default();
         let peer = remote::Peer { environment_id: "a".into(), online: true, threads: Some(vec![serde_json::json!({"threadId": "t"})]), ..Default::default() };
         poll.next(&mut cache, || tokio::spawn(async { Some(vec![peer]) })).await;
-
-        let started = tokio::time::Instant::now();
-        loop {
-            let peers = poll.next(&mut cache, || tokio::spawn(limited(std::future::pending()))).await;
-            assert_eq!(peers[0].threads.as_ref().unwrap().len(), 1, "threads are never dropped");
-            if !peers[0].online {
-                break;
-            }
-        }
-        assert_eq!(started.elapsed(), PEER_LIMIT);
         let failed = poll.next(&mut cache, || tokio::spawn(async { panic!("poll crashed") })).await;
-        assert!(!failed[0].online, "a crashed poll counts as a failed one");
+        assert!(!failed[0].online);
+        assert_eq!(failed[0].threads.as_ref().unwrap().len(), 1, "threads are never dropped");
     }
 
     #[test]
