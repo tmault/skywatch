@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -6,6 +7,7 @@ use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio::time::{sleep_until, Instant};
 
 use crate::patch::PatchFeed;
 use crate::world::{State as AircraftState, World, WorldSnapshot};
@@ -157,6 +159,48 @@ pub async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state, patch))
 }
 
+/// Patch clients get a full snapshot this often, so a page that has gone wrong for
+/// any reason puts itself right.
+const RESYNC: Duration = Duration::from_secs(60);
+
+/// The world frames for one client, starting with a full snapshot.
+struct Feed {
+    patch: bool,
+    frames: broadcast::Receiver<String>,
+    resync_at: Instant,
+    /// A frame was missed, so only a snapshot can come next. Kept here so that
+    /// cancelling `next` cannot lose it.
+    stale: bool,
+}
+
+impl Feed {
+    async fn start(state: &HubState, patch: bool) -> (String, Self) {
+        let (first, frames) = subscribe(state, patch).await;
+        (first, Self { patch, frames, resync_at: Instant::now() + RESYNC, stale: false })
+    }
+
+    /// The next frame to send, or `None` once the server is shutting down. Safe to cancel.
+    async fn next(&mut self, state: &HubState) -> Option<String> {
+        while !self.stale {
+            tokio::select! {
+                frame = self.frames.recv() => match frame {
+                    Ok(frame) => return Some(frame),
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(lagged = n, "ws client lagging behind");
+                        // The next full frame catches up, but a patch cannot be skipped.
+                        self.stale = self.patch;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                },
+                _ = sleep_until(self.resync_at), if self.patch => self.stale = true,
+            }
+        }
+        let snapshot;
+        (snapshot, *self) = Self::start(state, self.patch).await;
+        Some(snapshot)
+    }
+}
+
 /// A full snapshot frame and the receiver for every frame after it.
 async fn subscribe(state: &HubState, patch: bool) -> (String, broadcast::Receiver<String>) {
     // Subscribe under the lock so no tick falls between the snapshot and the rest.
@@ -174,7 +218,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, patch: bool) {
 
     let mut results = state.results.subscribe();
     // First frame: full snapshot of the current world.
-    let (first, mut frames) = subscribe(&state, patch).await;
+    let (first, mut feed) = Feed::start(&state, patch).await;
     if tx.send(Message::Text(first)).await.is_err() {
         return;
     }
@@ -206,21 +250,8 @@ async fn handle_socket(socket: WebSocket, state: HubState, patch: bool) {
                     }
                 }
             }
-            frame = frames.recv() => {
-                let frame = match frame {
-                    Ok(frame) => frame,
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(lagged = n, "ws client lagging behind");
-                        if !patch {
-                            continue; // the next full frame catches up
-                        }
-                        // A missed patch cannot be skipped: start over from a snapshot.
-                        let (snapshot, fresh) = subscribe(&state, patch).await;
-                        frames = fresh;
-                        snapshot
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
+            frame = feed.next(&state) => {
+                let Some(frame) = frame else { break };
                 if tx.send(Message::Text(frame)).await.is_err() {
                     break;
                 }
@@ -256,6 +287,69 @@ mod tests {
         assert_eq!(frame["type"], "delta");
         assert_eq!(frame["snapshot"]["aircraft"][0]["callsign"], "SKY1");
         assert!(frame["snapshot"]["airports"].is_array());
+    }
+
+    fn hub() -> HubState {
+        HubState {
+            world: Arc::new(Mutex::new(World::new())),
+            demo: false,
+            deltas: broadcast::channel(8).0,
+            patches: Arc::new(PatchFeed::new(8)),
+            results: broadcast::channel(8).0,
+            adapter_tx: mpsc::channel(8).0,
+        }
+    }
+
+    async fn ticks(state: &HubState, count: usize) {
+        for _ in 0..count {
+            if let Some(frame) = tick(&state.world, &state.deltas, &state.patches, 0.05).await {
+                let _ = state.deltas.send(frame);
+            }
+        }
+    }
+
+    fn parse(frame: Option<String>) -> serde_json::Value {
+        serde_json::from_str(&frame.unwrap()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_misses_patches_starts_over_from_a_snapshot() {
+        let state = hub();
+        let (_, mut feed) = Feed::start(&state, true).await;
+        state.world.lock().await.add(Aircraft::new("SKY1", Kind::Agent));
+        ticks(&state, 20).await; // more than the channel holds
+
+        // Interrupted while it waits for the world: the gap must not be forgotten.
+        let world = state.world.lock().await;
+        assert!(tokio::time::timeout(Duration::from_secs(1), feed.next(&state)).await.is_err());
+        drop(world);
+        let frame = parse(feed.next(&state).await);
+        assert_eq!(frame["type"], "snapshot");
+        assert_eq!(frame["snapshot"]["aircraft"][0]["callsign"], "SKY1");
+        ticks(&state, 1).await;
+        assert_eq!(parse(feed.next(&state).await)["type"], "patch");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_misses_full_frames_continues_with_the_next() {
+        let state = hub();
+        let (_, mut feed) = Feed::start(&state, false).await;
+        ticks(&state, 20).await;
+        assert_eq!(parse(feed.next(&state).await)["type"], "delta");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn patch_clients_get_a_full_snapshot_every_minute() {
+        let state = hub();
+        let (_, mut feed) = Feed::start(&state, true).await;
+        let mut kinds = Vec::new();
+        for _ in 0..150 {
+            ticks(&state, 1).await;
+            kinds.push(parse(feed.next(&state).await)["type"].as_str().unwrap().to_owned());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        assert_eq!(kinds.iter().filter(|kind| *kind == "snapshot").count(), 2);
+        assert_eq!(kinds.last().unwrap(), "patch");
     }
 
     #[tokio::test]
