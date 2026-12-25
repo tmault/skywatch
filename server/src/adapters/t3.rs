@@ -131,7 +131,10 @@ fn probe_environment_reachability() -> HashMap<String, bool> {
 #[derive(Default)]
 struct Probes {
     known: HashMap<String, bool>,
+    /// Kept until its command exits, wanted or not, so two never run at once.
     running: Option<tokio::task::JoinHandle<HashMap<String, bool>>>,
+    /// MCP answered while the probe was running, so its result is out of date.
+    discard: bool,
     /// When the last probe started, and the wait after it.
     last: Option<(tokio::time::Instant, Duration)>,
 }
@@ -139,26 +142,32 @@ struct Probes {
 impl Probes {
     /// Collect a finished probe, then start another if one is needed and due.
     async fn step(&mut self, needed: bool, start: impl FnOnce() -> tokio::task::JoinHandle<HashMap<String, bool>>) {
+        if let Some(finished) = self.running.take_if(|probe| probe.is_finished()) {
+            let found = finished.await.unwrap_or_default();
+            if !std::mem::take(&mut self.discard) {
+                self.record(found);
+            }
+        }
         if !needed {
             // Never fall back to an old probe if MCP stops answering.
             self.known.clear();
-            self.running = None;
+            self.discard = self.running.is_some();
             return;
-        }
-        if let Some(finished) = self.running.take_if(|probe| probe.is_finished()) {
-            let found = finished.await.unwrap_or_default();
-            let unchanged = found.is_empty() || found == self.known;
-            if let Some((_, wait)) = &mut self.last {
-                *wait = if unchanged { (*wait * 2).min(PROBE_BACKOFF) } else { PROBE_INTERVAL };
-            }
-            if !found.is_empty() {
-                self.known = found;
-            }
         }
         if self.running.is_none() && self.last.is_none_or(|(at, wait)| at.elapsed() >= wait) {
             let wait = self.last.map_or(PROBE_INTERVAL, |(_, wait)| wait);
             self.last = Some((tokio::time::Instant::now(), wait));
             self.running = Some(start());
+        }
+    }
+
+    fn record(&mut self, found: HashMap<String, bool>) {
+        let unchanged = found.is_empty() || found == self.known;
+        if let Some((_, wait)) = &mut self.last {
+            *wait = if unchanged { (*wait * 2).min(PROBE_BACKOFF) } else { PROBE_INTERVAL };
+        }
+        if !found.is_empty() {
+            self.known = found;
         }
     }
 }
@@ -710,6 +719,32 @@ mod tests {
 
         probes.step(false, || panic!("MCP answered, so nothing is probed")).await;
         assert!(probes.known.is_empty(), "MCP is the only source once it answers");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_probe_is_never_joined_by_another() {
+        let mut probes = Probes::default();
+        let begin = tokio::time::Instant::now();
+        let mut started = Vec::new();
+        while begin.elapsed() < Duration::from_secs(300) {
+            let now = begin.elapsed().as_secs();
+            // MCP answers for a while, then a device it has not reported is linked.
+            let needed = !(20..40).contains(&now);
+            probes
+                .step(needed, || {
+                    started.push(now);
+                    let online = started.len() > 1;
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_secs(200)).await;
+                        HashMap::from([("a".to_string(), online)])
+                    })
+                })
+                .await;
+            assert!(probes.known.is_empty(), "the first answer is out of date");
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        assert_eq!(started.len(), 2);
+        assert!(started[1] >= 200, "the second waits for the first to exit: {started:?}");
     }
 
     #[test]
