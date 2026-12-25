@@ -1994,10 +1994,11 @@ function applyKeyboardCamera(frameDt) {
 let ws = null;
 const lastStates = new Map();
 
+/** False when there is no open connection to send on. */
 function sendJson(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(obj));
-  }
+  if (ws?.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify(obj));
+  return true;
 }
 
 setupRadio({
