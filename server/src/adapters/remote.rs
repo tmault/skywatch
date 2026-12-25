@@ -17,7 +17,7 @@ pub struct Peer {
 pub struct Cache {
     peers: BTreeMap<String, Peer>,
     pub local: Option<Value>,
-    /// Local threads that were active in any poll so far.
+    /// Local threads that were active in an earlier poll and not yet reported done.
     pub seen: HashSet<String>,
 }
 impl Cache {

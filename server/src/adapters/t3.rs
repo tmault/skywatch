@@ -248,7 +248,7 @@ const ACTIVE_THREADS_SQL: &str = "SELECT t.thread_id, t.title, t.updated_at,
 
 /// Query recent active (non-deleted, non-archived, non-settled) threads across
 /// all projects from SQLite (fast), or fall back to `t3 thread list --json`.
-/// Also returns which threads in `seen` (every thread active in an earlier poll) are
+/// Also returns which threads in `seen` (those active in an earlier poll) are
 /// now done/archived/deleted, so any aircraft already in the world can taxi out,
 /// take off, and fly away forever.
 fn poll_threads(seen: &mut HashSet<String>) -> Option<(Vec<SessionEntry>, HashSet<String>)> {
@@ -291,6 +291,7 @@ const DONE_THREADS_SQL: &str = "SELECT t.thread_id
 
 /// Threads that were active in an earlier poll and are done now. Only those can own
 /// an aircraft that has to depart, so the rest of T3's history is never looked at.
+/// Each is reported once, then forgotten unless it becomes active again.
 fn newly_done(
     seen: &mut HashSet<String>,
     active: &[SessionEntry],
@@ -306,7 +307,9 @@ fn newly_done(
         query(&serde_json::to_string(&gone).expect("strings serialize"))
     };
     seen.extend(active.into_iter().map(str::to_owned));
-    done.unwrap_or_default().into_iter().map(|r| r.thread_id).collect()
+    let done: HashSet<String> = done.unwrap_or_default().into_iter().map(|r| r.thread_id).collect();
+    seen.retain(|id| !done.contains(id));
+    done
 }
 
 /// All external data collected outside the world mutex so I/O never stalls the
@@ -756,15 +759,17 @@ mod tests {
         let mut poll = |active: &[&str]| {
             newly_done(&mut seen, &entries(active), |ids| {
                 asked.borrow_mut().push(ids.to_owned());
-                Some(vec![ThreadIdRow { thread_id: "b".into() }])
+                ids.contains('b').then(|| vec![ThreadIdRow { thread_id: "b".into() }])
             })
         };
         assert!(poll(&["b", "a"]).is_empty());
         assert!(poll(&["a", "b"]).is_empty());
         assert!(asked.borrow().is_empty(), "nothing is asked while everything stays active");
         assert_eq!(poll(&["a"]), HashSet::from(["b".to_string()]));
-        assert_eq!(poll(&["c"]), HashSet::from(["b".to_string()]));
-        assert_eq!(*asked.borrow(), [r#"["b"]"#, r#"["a","b"]"#]);
+        assert!(poll(&["c"]).is_empty(), "a departure is reported once");
+        assert!(poll(&["b", "c"]).is_empty(), "reopened");
+        assert_eq!(poll(&["c"]), HashSet::from(["b".to_string()]), "and done again");
+        assert_eq!(*asked.borrow(), [r#"["b"]"#, r#"["a"]"#, r#"["a"]"#, r#"["a","b"]"#]);
     }
 
     #[test]
