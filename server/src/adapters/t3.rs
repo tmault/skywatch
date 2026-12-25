@@ -16,16 +16,16 @@ use crate::world::wrap_centered;
 #[cfg(test)]
 use crate::world::{Aircraft, Kind, ModelClass, State, World, HOME_GATES, RUNWAY_THRESHOLD};
 use crate::world::{Airport, SATELLITE_SLOTS};
+use crate::viewers::Viewers;
 use crate::ws::{ClientFrame, SharedWorld};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
-/// Poll interval for the thread list & subagents.
-const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// How many actively working threads to fly concurrently.
 const MAX_AIRCRAFT: usize = 6;
 /// Recently finished sub-agents linger on the wing briefly before peeling off.
@@ -369,6 +369,7 @@ fn fetch_poll_data(
     reachability: &HashMap<String, bool>,
     cache: &mut remote::Cache,
     last_local_jobs: &mut Vec<scheduled::JobEntry>,
+    with_tasks: bool,
 ) -> Option<(PollData, Vec<scheduled::JobEntry>)> {
     let local_environment_id = state_dir()
         .and_then(|dir| std::fs::read_to_string(dir.join("environment-id")).ok())
@@ -402,12 +403,6 @@ fn fetch_poll_data(
     let linger = subagent_linger_secs();
     let mut all_subagents = poll_subagents(&local_ids, now);
 
-    // Linked devices' scheduled tasks change slowly and cost one MCP call per
-    // project, so they ride along on every fifth poll; the cache keeps them between.
-    static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let with_tasks = POLLS
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .is_multiple_of(5);
     let updates = tokio::runtime::Handle::current()
         .block_on(t3_mcp::poll(with_tasks))
         .unwrap_or_default();
@@ -449,7 +444,7 @@ fn fetch_poll_data(
 /// Move an already-placed ground aircraft to its newly assigned slot by
 /// taxiing it along the painted routes — a poll must never copy its
 /// coordinates (that is how queued planes used to teleport).
-pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
+pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>, viewers: Arc<Viewers>) {
     let home_name = local_device_name();
     let mut callsigns = Callsigns::default();
     let mut taxiway_cs = TaxiwayCallsigns::default();
@@ -490,11 +485,17 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
         tokio::spawn(async move {
             let mut cache = remote::Cache::default();
             let mut jobs = Vec::new();
+            // Linked devices' scheduled tasks change slowly and cost one MCP call per
+            // project, so they ride along on every fifth poll and after a quiet spell;
+            // the cache keeps them between.
+            let mut polls_until_tasks = 0;
             loop {
+                let with_tasks = polls_until_tasks == 0;
+                polls_until_tasks = if with_tasks { 4 } else { polls_until_tasks - 1 };
                 let hn = home_clone.clone();
                 let snap_reach = reach.read().map(|g| g.clone()).unwrap_or_default();
                 let res = tokio::task::spawn_blocking(move || {
-                    let data = fetch_poll_data(&hn, &snap_reach, &mut cache, &mut jobs);
+                    let data = fetch_poll_data(&hn, &snap_reach, &mut cache, &mut jobs, with_tasks);
                     (data, cache, jobs)
                 })
                 .await;
@@ -517,7 +518,9 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                 } else {
                     tracing::warn!("t3 poll failed; keeping world as-is");
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                if viewers.next_poll(tokio::time::Instant::now()).await {
+                    polls_until_tasks = 0;
+                }
             }
         });
     }

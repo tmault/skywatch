@@ -4,6 +4,7 @@ mod seed;
 mod time;
 mod theme;
 mod usage;
+mod viewers;
 mod world;
 mod ws;
 
@@ -36,6 +37,7 @@ async fn main() {
     let world: SharedWorld = Arc::new(Mutex::new(World::new()));
     // Keep no receiver here: the ticker skips building frames while none exist.
     let (deltas, _) = broadcast::channel::<String>(BROADCAST_CAPACITY);
+    let viewers = Arc::new(viewers::Viewers::default());
     let (adapter_tx, mut adapter_rx) = mpsc::channel(ADAPTER_CHANNEL_BUFFER);
 
     // Demo mode: seed a fixed cast and run the scripted state machine.
@@ -62,10 +64,11 @@ async fn main() {
             adapter_rx,
             config,
             deltas.clone(),
+            Arc::clone(&viewers),
         ));
         tracing::info!("OpenCode adapter enabled");
     } else if driver == adapters::config::Driver::T3 {
-        tokio::spawn(adapters::t3::run(Arc::clone(&world), adapter_rx));
+        tokio::spawn(adapters::t3::run(Arc::clone(&world), adapter_rx, Arc::clone(&viewers)));
         tracing::info!("t3 adapter enabled");
     } else if demo_mode {
         {
@@ -124,6 +127,7 @@ async fn main() {
             demo: !live_mode && demo_mode,
             deltas,
             adapter_tx,
+            viewers,
         })
         .fallback(get(move |req: Request| {
             let serve_dir = serve_dir.clone();

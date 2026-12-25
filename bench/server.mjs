@@ -81,15 +81,19 @@ if (opt['t3-home']) symlinkSync(join(resolve(opt['t3-home']), 'userdata', 'state
 const scenarios = {
   'demo, no browser': { env: () => ({ SKYWATCH_T3: '0' }) },
   'demo, one browser': { client: true, env: () => ({ SKYWATCH_T3: '0' }) },
-  't3, no browser': {
+  't3, one browser': {
+    client: true,
     answer: (_, raw) => { const body = JSON.parse(raw); return body.id === undefined ? undefined : { jsonrpc: '2.0', id: body.id, result: mcp(body) }; },
     env: (url) => ({ SKYWATCH_T3: '1', SKYWATCH_T3_MCP_URL: `${url}/mcp`, SKYWATCH_T3_TOKEN_FILE: token, T3CODE_HOME: join(temp, 't3'), SKYWATCH_T3_CLI: '/bin/false' }),
   },
-  'opencode, no browser': {
+  'opencode, one browser': {
+    client: true,
     answer: (req) => { const [path, query = ''] = req.url.split('?'); return openCode(path, query); },
     env: (url) => ({ SKYWATCH_DRIVER: 'opencode', SKYWATCH_OPENCODE_URL: url }),
   },
 };
+// Adapters poll once a minute with nobody watching: use --seconds 120 or more here.
+for (const driver of ['t3', 'opencode']) scenarios[`${driver}, no browser`] = { ...scenarios[`${driver}, one browser`], client: false };
 
 async function measure(name, scenario, label, bin, port) {
   const mock = scenario.answer && await backend(scenario.answer);
@@ -102,16 +106,17 @@ async function measure(name, scenario, label, bin, port) {
       ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
       ws.onmessage = (e) => { bytes += e.data.length; };
     }
-    const before = cpuSeconds(child.pid);
+    const before = cpuSeconds(child.pid), requests = mock?.log.length;
     await sleep(seconds * 1000);
     const row = { scenario: name, build: label, 'cpu %': +((cpuSeconds(child.pid) - before) / seconds * 100).toFixed(2) };
     ws?.close();
     if (ws) row['KB/s'] = Math.round(bytes / seconds / 1024);
     if (mock) {
+      row['requests/min'] = Math.round((mock.log.length - requests) / seconds * 60);
       const seen = polls(mock.log).sort((a, b) => a.ms - b.ms);
-      row['poll ms (median)'] = Math.round(seen[seen.length >> 1]?.ms);
-      row['poll ms (max)'] = Math.round(seen.at(-1)?.ms);
-      row['requests (max)'] = Math.max(...seen.map((p) => p.requests));
+      row['poll ms (median)'] = Math.round(seen[seen.length >> 1]?.ms ?? 0);
+      row['poll ms (max)'] = Math.round(seen.at(-1)?.ms ?? 0);
+      row['requests (max)'] = Math.max(0, ...seen.map((p) => p.requests));
     }
     return row;
   } finally {

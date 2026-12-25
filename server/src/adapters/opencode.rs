@@ -2,6 +2,7 @@
 use super::{fleet::*, scheduled};
 use crate::{
     time::format_rfc3339,
+    viewers::Viewers,
     world::{Airport, ChatLinks, ScheduledJob, World, SATELLITE_SLOTS},
     ws::{ClientFrame, SharedWorld},
 };
@@ -12,9 +13,13 @@ use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::{
+    sync::{broadcast, mpsc},
+    time::Instant,
+};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
@@ -679,6 +684,7 @@ pub async fn run(
     mut rx: mpsc::Receiver<ClientFrame>,
     config: Config,
     results: broadcast::Sender<String>,
+    viewers: Arc<Viewers>,
 ) {
     let api = match Api::new(config) {
         Ok(api) => api,
@@ -688,11 +694,14 @@ pub async fn run(
         }
     };
     let mut state = DriverState::default();
-    let mut interval = tokio::time::interval(Duration::from_secs(3));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut refreshed = Instant::now();
+    state.refresh(&api, &world).await;
     loop {
         tokio::select! {
-            _ = interval.tick() => state.refresh(&api, &world).await,
+            _ = viewers.next_poll(refreshed) => {
+                refreshed = Instant::now();
+                state.refresh(&api, &world).await;
+            }
             frame = rx.recv() => {
                 let Some(frame) = frame else {return};
                 let result = state.command(&api, &world, &frame).await;
@@ -939,7 +948,7 @@ mod tests {
         let world = std::sync::Arc::new(tokio::sync::Mutex::new(World::new()));
         let (tx, rx) = mpsc::channel(8);
         let (results, mut result_rx) = broadcast::channel(8);
-        let adapter = tokio::spawn(run(world.clone(), rx, config(&url), results));
+        let adapter = tokio::spawn(run(world.clone(), rx, config(&url), results, Arc::default()));
         let id = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if let Some(a) = world

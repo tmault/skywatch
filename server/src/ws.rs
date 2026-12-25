@@ -7,6 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
+use crate::viewers::Viewers;
 use crate::world::{State as AircraftState, World, WorldSnapshot};
 
 /// Shared world state behind an async mutex.
@@ -61,6 +62,8 @@ pub struct HubState {
     pub deltas: broadcast::Sender<String>,
     /// mpsc channel consumed by the adapter layer (Task 4).
     pub adapter_tx: AdapterTx,
+    /// Lets adapters poll less while no browser is connected.
+    pub viewers: Arc<Viewers>,
 }
 
 #[derive(Serialize)]
@@ -145,6 +148,7 @@ async fn handle_socket(socket: WebSocket, state: HubState) {
         // Subscribe under the lock so no tick falls between the snapshot and the deltas.
         (frame_json("snapshot", world.snapshot()), state.deltas.subscribe())
     };
+    let _viewer = state.viewers.join();
     if tx.send(Message::Text(first)).await.is_err() {
         return;
     }
@@ -232,6 +236,7 @@ mod tests {
             world: Arc::clone(&world),
             deltas,
             adapter_tx,
+            viewers: Arc::default(),
         };
         handle_frame(
             &state,
@@ -273,6 +278,7 @@ mod tests {
             world: Arc::clone(&world),
             deltas,
             adapter_tx,
+            viewers: Arc::default(),
         };
 
         handle_frame(
@@ -310,6 +316,7 @@ mod tests {
             demo: false,
             deltas,
             adapter_tx,
+            viewers: Arc::default(),
         };
         handle_frame(
             &state,
@@ -337,6 +344,7 @@ mod tests {
             world: Arc::clone(&world),
             deltas,
             adapter_tx,
+            viewers: Arc::default(),
         };
 
         handle_frame(
