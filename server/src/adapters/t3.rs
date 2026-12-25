@@ -26,7 +26,7 @@ use tokio::sync::mpsc;
 
 /// Poll interval for the thread list & subagents.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
-/// Rest between reachability probes through the T3 CLI.
+/// Least time between reachability probes through the T3 CLI.
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
 /// How many actively working threads to fly concurrently.
 const MAX_AIRCRAFT: usize = 6;
@@ -480,8 +480,8 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
         tokio::spawn(async move {
             // Probed in the background so fast polls never wait on offline peers.
             let reach = std::sync::Arc::new(std::sync::RwLock::new(HashMap::<String, bool>::new()));
-            // Unfinished while a probe runs and for PROBE_INTERVAL after it.
             let mut probe: Option<tokio::task::JoinHandle<()>> = None;
+            let mut probed_at: Option<tokio::time::Instant> = None;
             let mut cache = remote::Cache::default();
             let mut jobs = Vec::new();
             loop {
@@ -513,7 +513,10 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                         if let Ok(mut guard) = reach.write() {
                             guard.clear();
                         }
-                    } else if probe.as_ref().is_none_or(|p| p.is_finished()) {
+                    } else if probe.as_ref().is_none_or(|p| p.is_finished())
+                        && probed_at.is_none_or(|at| at.elapsed() >= PROBE_INTERVAL)
+                    {
+                        probed_at = Some(tokio::time::Instant::now());
                         let reach = std::sync::Arc::clone(&reach);
                         probe = Some(tokio::spawn(async move {
                             if let Ok(map) = tokio::task::spawn_blocking(probe_environment_reachability).await {
@@ -523,7 +526,6 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                                     }
                                 }
                             }
-                            tokio::time::sleep(PROBE_INTERVAL).await;
                         }));
                     }
                     if poll_tx.send(data).await.is_err() {
