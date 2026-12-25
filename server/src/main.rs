@@ -7,14 +7,17 @@ mod usage;
 mod world;
 mod ws;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, VARY};
+use axum::http::{HeaderValue, Method, StatusCode};
+use axum::middleware::map_response;
 use axum::response::Response;
-use axum::routing::{get, Router};
+use axum::routing::{any, get, MethodRouter, Router};
 use tokio::sync::{broadcast, mpsc, Mutex};
 use tower::ServiceExt;
 use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
@@ -118,13 +121,10 @@ async fn main() {
 
     // T3 adapter relays messages via `t3 thread send` when enabled.
 
-    // Serve the browser client; unknown paths fall back to index.html with 200.
-    let web_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    let web_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .join("web");
-    let serve_dir = ServeDir::new(&web_dir);
-    let index_bytes = std::fs::read(web_dir.join("index.html")).expect("web/index.html");
 
     let app = Router::new()
         .route("/config.json", get(move || { let config = boot_config.clone(); async move { axum::Json(config) } }))
@@ -136,27 +136,7 @@ async fn main() {
             deltas,
             adapter_tx,
         })
-        .fallback(get(move |req: Request| {
-            let serve_dir = serve_dir.clone();
-            let index_bytes = index_bytes.clone();
-            async move {
-                let mut res = serve_dir.oneshot(req).await.unwrap();
-                if res.status() == StatusCode::NOT_FOUND {
-                    Response::builder()
-                        .status(StatusCode::OK)
-                        .header("content-type", "text/html")
-                        .header("cache-control", "no-cache")
-                        .body(Body::from(index_bytes))
-                        .unwrap()
-                } else {
-                    res.headers_mut().insert(
-                        axum::http::header::CACHE_CONTROL,
-                        axum::http::HeaderValue::from_static("no-cache"),
-                    );
-                    res.map(Body::new)
-                }
-            }
-        }).layer(gzip()));
+        .fallback(static_files(&web_dir));
 
     let port = std::env::var("SKYWATCH_PORT").unwrap_or_else(|_| "8422".to_string());
     let host = std::env::var("SKYWATCH_HOST").unwrap_or_else(|_| "0.0.0.0".to_string());
@@ -170,51 +150,149 @@ async fn main() {
     axum::serve(listener, app).await.unwrap();
 }
 
+/// Serves the browser client; unknown paths fall back to index.html with 200.
+fn static_files(web_dir: &Path) -> MethodRouter {
+    let serve_dir = ServeDir::new(web_dir);
+    let index_bytes = std::fs::read(web_dir.join("index.html")).expect("web/index.html");
+    // Not `get`, which empties a HEAD body too early and reports a length of zero.
+    // ServeDir turns away other methods.
+    any(move |mut req: Request| {
+        // Answer HEAD as GET, so the gzip layer sees the real body and sets the same
+        // headers. The HTTP server never sends a body for HEAD.
+        if req.method() == Method::HEAD {
+            *req.method_mut() = Method::GET;
+        }
+        let serve_dir = serve_dir.clone();
+        let index_bytes = index_bytes.clone();
+        async move {
+            let mut res = serve_dir.oneshot(req).await.unwrap();
+            if res.status() == StatusCode::NOT_FOUND {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/html")
+                    .header("cache-control", "no-cache")
+                    .body(Body::from(index_bytes))
+                    .unwrap()
+            } else {
+                res.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                res.map(Body::new)
+            }
+        }
+    })
+    .layer(gzip())
+    // The gzip layer leaves this off 304s and byte ranges, where caches need it too.
+    .layer(map_response(|mut res: Response| async {
+        res.headers_mut().insert(VARY, HeaderValue::from_static("accept-encoding"));
+        res
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, IF_MODIFIED_SINCE, LAST_MODIFIED, RANGE};
-    use axum::http::HeaderMap;
+    use axum::http::header::{
+        ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, DATE, IF_MODIFIED_SINCE, LAST_MODIFIED, RANGE,
+        TRANSFER_ENCODING,
+    };
+    use axum::http::{HeaderMap, HeaderName};
 
-    async fn fetch(path: &str, headers: &[(axum::http::HeaderName, &str)]) -> (StatusCode, HeaderMap, usize) {
-        let app: Router = Router::new().fallback_service(ServeDir::new(fixtures())).layer(gzip());
-        let mut req = Request::builder().uri(path);
-        for (name, value) in headers {
-            req = req.header(name, *value);
-        }
-        let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
-        let (parts, body) = res.into_parts();
-        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-        (parts.status, parts.headers, bytes.len())
+    const GZIP: (HeaderName, &str) = (ACCEPT_ENCODING, "gzip");
+
+    /// The real static route, served over HTTP from a throwaway web directory.
+    struct Site {
+        url: String,
+        server: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
     }
 
-    fn fixtures() -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("skywatch-gzip-{}", std::process::id()))
+    impl Site {
+        async fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("index.html"), "<p>hello</p>\n".repeat(1000)).unwrap();
+            std::fs::write(dir.path().join("large.js"), "const a = 1;\n".repeat(1000)).unwrap();
+            std::fs::write(dir.path().join("tiny.js"), "const a = 1;\n").unwrap();
+            let app: Router = Router::new().fallback(static_files(dir.path()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { url, server, _dir: dir }
+        }
+
+        async fn send(&self, method: Method, path: &str, headers: &[(HeaderName, &str)]) -> (StatusCode, HeaderMap, usize) {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut req = client.request(method, format!("{}{path}", self.url));
+            for (name, value) in headers {
+                req = req.header(name, *value);
+            }
+            let res = req.send().await.unwrap();
+            let (status, mut headers) = (res.status(), res.headers().clone());
+            headers.remove(DATE);
+            // Describes how the body is sent, so HEAD may leave it out.
+            headers.remove(TRANSFER_ENCODING);
+            (status, headers, res.bytes().await.unwrap().len())
+        }
+
+        async fn get(&self, path: &str, headers: &[(HeaderName, &str)]) -> (StatusCode, HeaderMap, usize) {
+            self.send(Method::GET, path, headers).await
+        }
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    fn vary(headers: &HeaderMap) -> Vec<&str> {
+        headers.get_all(VARY).iter().map(|value| value.to_str().unwrap()).collect()
     }
 
     #[tokio::test]
     async fn static_files_are_gzipped_without_breaking_revalidation_or_ranges() {
-        std::fs::create_dir_all(fixtures()).unwrap();
-        std::fs::write(fixtures().join("large.js"), "const a = 1;\n".repeat(1000)).unwrap();
-        std::fs::write(fixtures().join("tiny.js"), "const a = 1;\n").unwrap();
-        let gzip = (ACCEPT_ENCODING, "gzip");
-        let (_, plain_headers, plain) = fetch("/large.js", &[]).await;
+        let site = Site::start().await;
+        let (_, plain_headers, plain) = site.get("/large.js", &[]).await;
         assert!(!plain_headers.contains_key(CONTENT_ENCODING), "only when the client accepts it");
+        assert_eq!(vary(&plain_headers), ["accept-encoding"]);
 
-        let (status, headers, small) = fetch("/large.js", &[gzip.clone()]).await;
+        let (status, headers, small) = site.get("/large.js", &[GZIP]).await;
         assert_eq!((status, headers[CONTENT_ENCODING].as_bytes()), (StatusCode::OK, &b"gzip"[..]));
+        assert_eq!(vary(&headers), ["accept-encoding"]);
         assert!(small * 2 < plain, "{small} of {plain} bytes");
 
         let modified = headers[LAST_MODIFIED].to_str().unwrap();
-        let (status, _, body) = fetch("/large.js", &[gzip.clone(), (IF_MODIFIED_SINCE, modified)]).await;
+        let (status, headers, body) = site.get("/large.js", &[GZIP, (IF_MODIFIED_SINCE, modified)]).await;
         assert_eq!((status, body), (StatusCode::NOT_MODIFIED, 0));
+        assert_eq!(vary(&headers), ["accept-encoding"], "a 304 varies like its 200");
 
-        let (status, headers, body) = fetch("/large.js", &[gzip.clone(), (RANGE, "bytes=0-1999")]).await;
+        let (_, headers, _) = site.get("/tiny.js", &[GZIP]).await;
+        assert!(!headers.contains_key(CONTENT_ENCODING), "tiny files are sent as they are");
+    }
+
+    #[tokio::test]
+    async fn byte_ranges_are_uncompressed_and_vary_like_the_full_file() {
+        let (status, headers, body) = Site::start().await.get("/large.js", &[GZIP, (RANGE, "bytes=0-1999")]).await;
         assert_eq!((status, body), (StatusCode::PARTIAL_CONTENT, 2000));
         assert!(!headers.contains_key(CONTENT_ENCODING), "a byte range is not a gzip stream");
+        assert_eq!(vary(&headers), ["accept-encoding"]);
+    }
 
-        let (_, headers, _) = fetch("/tiny.js", &[gzip]).await;
-        assert!(!headers.contains_key(CONTENT_ENCODING), "tiny files are sent as they are");
-        std::fs::remove_dir_all(fixtures()).unwrap();
+    #[tokio::test]
+    async fn head_reports_the_same_headers_as_get() {
+        let site = Site::start().await;
+        for path in ["/large.js", "/tiny.js", "/", "/no/such/page"] {
+            for accept in [&[GZIP][..], &[]] {
+                let (status, headers, _) = site.get(path, accept).await;
+                let head = site.send(Method::HEAD, path, accept).await;
+                assert_eq!(head, (status, headers, 0), "{path} {accept:?}");
+            }
+        }
+        let (_, headers, _) = site.send(Method::HEAD, "/large.js", &[]).await;
+        assert_eq!(headers[CONTENT_LENGTH], "13000");
+    }
+
+    #[tokio::test]
+    async fn other_methods_are_refused() {
+        let (status, _, _) = Site::start().await.send(Method::POST, "/large.js", &[]).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
     }
 }
