@@ -19,3 +19,11 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 base64 = "0.22"
+
+# Each worktree has its own target directory, so keep debug builds small.
+# Backtraces still show file and line numbers for this crate.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
