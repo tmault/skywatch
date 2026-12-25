@@ -58,7 +58,8 @@ fn add_dir(dir: &Path, url: &str, files: &mut HashMap<String, File>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
         let Ok(name) = entry.file_name().into_string() else { continue };
-        if path.is_dir() {
+        // Links to directories are not followed: one pointing back up would never end.
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             add_dir(&path, &format!("{url}{name}/"), files);
         } else if matches!(path.extension().and_then(|e| e.to_str()), Some("html" | "js" | "css" | "json" | "svg")) {
             let url = if name == "index.html" { url.to_owned() } else { format!("{url}{name}") };
@@ -124,6 +125,17 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!(gzipped.get("/vendor/a.js").await.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_back_up_the_tree_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.js"), "a").unwrap();
+        for link in ["one", "two"] {
+            std::os::unix::fs::symlink(dir.path(), dir.path().join(link)).unwrap();
+        }
+        assert_eq!(Gzipped::new(dir.path()).0.into_keys().collect::<Vec<_>>(), ["/a.js"]);
     }
 
     #[test]
