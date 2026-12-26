@@ -422,6 +422,8 @@ fn extract_peer_threads(
     (entries, done_or_archived, subagents)
 }
 
+// Allow both 30-second listing phases plus session setup and reconnection.
+const PEER_DEADLINE: Duration = Duration::from_secs(120);
 type PeerTask = tokio::task::JoinHandle<Option<Vec<remote::Peer>>>;
 
 /// A poll of the linked devices that may outlast several local polls, so a device
@@ -432,7 +434,11 @@ struct PeerPoll {
     started: bool,
 }
 impl PeerPoll {
-    /// Continue the running poll or `start` one, then return the peers to show: fresh
+    async fn bounded(request: impl std::future::Future<Output = Option<Vec<remote::Peer>>>) -> Option<Vec<remote::Peer>> {
+        tokio::time::timeout(PEER_DEADLINE, request).await.unwrap_or_default()
+    }
+
+    /// Continue the running poll or start one, then return the peers to show: fresh
     /// ones, or the last known ones if it needs longer. Give the first poll up to ten seconds
     /// to place existing remote threads before switching to short waits.
     async fn next(&mut self, cache: &mut remote::Cache, start: impl FnOnce() -> PeerTask) -> Vec<remote::Peer> {
@@ -493,7 +499,7 @@ fn fetch_poll_data(
     let runtime = tokio::runtime::Handle::current();
     let peers = runtime.block_on(peer_poll.next(cache, || {
         let runtime = runtime.clone();
-        tokio::task::spawn_blocking(move || runtime.block_on(t3_mcp::poll(with_tasks)))
+        tokio::task::spawn_blocking(move || runtime.block_on(PeerPoll::bounded(t3_mcp::poll(with_tasks))))
     }));
     // Scheduled jobs: a failed local read keeps the last known jobs.
     if let Some(local_jobs) = scheduled::poll_local_tasks() {
@@ -759,38 +765,42 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_hung_device_poll_is_waited_for_only_the_first_time() {
-        let answer = |millis, online| {
-            move || {
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(millis)).await;
-                    Some(vec![remote::Peer { environment_id: "a".into(), online, threads: Some(vec![]), ..Default::default() }])
-                })
-            }
+    async fn slow_peer_poll_is_reused_until_it_finishes() {
+        let answer = |millis, online| async move {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            Some(vec![remote::Peer { environment_id: "a".into(), online, threads: Some(vec![]), ..Default::default() }])
         };
         let mut cache = remote::Cache::default();
         let mut poll = PeerPoll::default();
         let started = tokio::time::Instant::now();
-        assert!(poll.next(&mut cache, answer(8000, true)).await[0].online);
-        assert_eq!(started.elapsed().as_secs(), 8, "the first answer is complete");
-
-        for waited in [9, 10] {
-            assert!(poll.next(&mut cache, answer(2500, false)).await[0].online, "last known state");
-            assert_eq!(started.elapsed().as_secs(), waited);
-        }
-        assert!(!poll.next(&mut cache, answer(99_000, true)).await[0].online, "the same poll finishes");
-        assert!(poll.next(&mut cache, answer(0, true)).await[0].online, "and the next one starts");
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(8000, true)))).await[0].online);
+        assert_eq!(started.elapsed().as_secs(), 8);
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(2500, false)))).await[0].online);
+        assert!(poll.running.is_some());
+        assert!(poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert_eq!(started.elapsed().as_secs(), 10);
+        assert!(!poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert!(poll.running.is_none());
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(0, true)))).await[0].online);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_stalled_first_poll_yields_without_starting_a_duplicate() {
+    async fn stalled_peer_poll_expires_and_allows_retry() {
         let mut cache = remote::Cache::default();
+        let peer = || remote::Peer { environment_id: "a".into(), online: true, threads: Some(vec![]), ..Default::default() };
+        cache.merge(vec![peer()]);
         let mut poll = PeerPoll::default();
         let start = tokio::time::Instant::now();
-        poll.next(&mut cache, || tokio::spawn(std::future::pending())).await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { rx.await.unwrap(); None }))).await;
         assert_eq!(start.elapsed(), Duration::from_secs(10));
         poll.next(&mut cache, || panic!("duplicate poll")).await;
         assert_eq!(start.elapsed(), Duration::from_secs(10) + PEER_PATIENCE);
+        tokio::time::sleep_until(start + PEER_DEADLINE + PEER_PATIENCE).await;
+        assert!(tx.is_closed(), "the stalled request was dropped");
+        assert!(!poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert!(poll.running.is_none());
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { Some(vec![peer()]) }))).await[0].online);
     }
 
     #[tokio::test]
@@ -798,8 +808,8 @@ mod tests {
         let mut cache = remote::Cache::default();
         let mut poll = PeerPoll::default();
         let peer = remote::Peer { environment_id: "a".into(), online: true, threads: Some(vec![serde_json::json!({"threadId": "t"})]), ..Default::default() };
-        poll.next(&mut cache, || tokio::spawn(async { Some(vec![peer]) })).await;
-        let failed = poll.next(&mut cache, || tokio::spawn(async { panic!("poll crashed") })).await;
+        poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { Some(vec![peer]) }))).await;
+        let failed = poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async { panic!("poll crashed") }))).await;
         assert!(!failed[0].online);
         assert_eq!(failed[0].threads.as_ref().unwrap().len(), 1, "threads are never dropped");
     }
