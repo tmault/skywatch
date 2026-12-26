@@ -1,7 +1,7 @@
 //! Last-known peer snapshots: a failed or partial poll is never a deletion.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Peer {
@@ -17,6 +17,10 @@ pub struct Peer {
 pub struct Cache {
     peers: BTreeMap<String, Peer>,
     pub local: Option<Value>,
+    /// Local threads that may own an aircraft: active in the last poll, or still landing.
+    pub seen: HashSet<String>,
+    /// Threads whose aircraft was landing when this poll began.
+    pub landing: HashSet<String>,
 }
 impl Cache {
     pub fn knows(&self, environment: &str) -> bool {
