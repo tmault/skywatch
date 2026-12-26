@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio::time::{sleep_until, Instant};
 
 use crate::patch::PatchFeed;
+use crate::viewers::Viewers;
 use crate::world::{State as AircraftState, World, WorldSnapshot};
 
 /// Shared world state behind an async mutex.
@@ -68,6 +69,8 @@ pub struct HubState {
     pub results: broadcast::Sender<String>,
     /// mpsc channel consumed by the adapter layer (Task 4).
     pub adapter_tx: AdapterTx,
+    /// Lets adapters poll less while no browser is connected.
+    pub viewers: Arc<Viewers>,
 }
 
 #[derive(Serialize)]
@@ -219,6 +222,7 @@ async fn handle_socket(socket: WebSocket, state: HubState, patch: bool) {
     let mut results = state.results.subscribe();
     // First frame: full snapshot of the current world.
     let (first, mut feed) = Feed::start(&state, patch).await;
+    let _viewer = state.viewers.join();
     if tx.send(Message::Text(first)).await.is_err() {
         return;
     }
@@ -291,6 +295,7 @@ mod tests {
 
     fn hub() -> HubState {
         HubState {
+            viewers: Arc::default(),
             world: Arc::new(Mutex::new(World::new())),
             demo: false,
             deltas: broadcast::channel(8).0,
@@ -370,6 +375,7 @@ mod tests {
             patches: Arc::new(PatchFeed::new(8)),
             results: broadcast::channel(8).0,
             adapter_tx,
+            viewers: Arc::default(),
         };
         handle_frame(
             &state,
@@ -413,6 +419,7 @@ mod tests {
             patches: Arc::new(PatchFeed::new(8)),
             results: broadcast::channel(8).0,
             adapter_tx,
+            viewers: Arc::default(),
         };
 
         handle_frame(
@@ -452,6 +459,7 @@ mod tests {
             patches: Arc::new(PatchFeed::new(8)),
             results: broadcast::channel(8).0,
             adapter_tx,
+            viewers: Arc::default(),
         };
         handle_frame(
             &state,
@@ -481,6 +489,7 @@ mod tests {
             patches: Arc::new(PatchFeed::new(8)),
             results: broadcast::channel(8).0,
             adapter_tx,
+            viewers: Arc::default(),
         };
 
         handle_frame(
