@@ -12,6 +12,7 @@ on:
       - .github/workflows/macos.yml
       - scripts/pair_t3.py
       - server/Cargo.lock
+      - server/Cargo.toml
       - server/src/adapters/t3_store.rs
       - server/src/platform.rs
   workflow_dispatch:
