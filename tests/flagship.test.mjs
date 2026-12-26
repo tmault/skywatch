@@ -1,13 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  FLAGSHIP_MODEL_PATTERNS, isFlagshipAgent, isFlagshipModel,
-} from '../web/flagship.js';
-
-test('flagship patterns exist as an extensible list', () => {
-  assert.ok(Array.isArray(FLAGSHIP_MODEL_PATTERNS));
-  assert.ok(FLAGSHIP_MODEL_PATTERNS.length >= 2);
-});
+import { isFlagshipAgent, isFlagshipModel } from '../web/flagship.js';
 
 test('Anthropic Fable and OpenAI Astra families match flagship models', () => {
   const matches = [

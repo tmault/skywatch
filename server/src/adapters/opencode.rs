@@ -784,8 +784,10 @@ mod tests {
             axum::Router::new()
                 .route(
                     "/redirect",
-                    get(|| async { Redirect::temporary("http://127.0.0.1:1/secret") }),
+                    get(|| async { Redirect::temporary("/elsewhere") }),
                 )
+                // Reachable, so following the redirect would look like success.
+                .route("/elsewhere", get(|| async { axum::Json(json!({})) }))
                 .route(
                     "/fail",
                     axum::routing::post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),

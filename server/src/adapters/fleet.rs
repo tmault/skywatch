@@ -464,12 +464,6 @@ pub(super) fn is_stale(updated_at: &Option<String>, now: i64) -> bool {
         .unwrap_or(false)
 }
 
-/// Gate slot i at the home device airport (6 gates along the terminal).
-#[cfg(test)]
-pub(super) fn home_gate_slot(i: usize) -> [f32; 2] {
-    HOME_GATES[i % HOME_GATES.len()]
-}
-
 pub(super) fn local_device_name() -> String {
     crate::platform::device_name()
 }

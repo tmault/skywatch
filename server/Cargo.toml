@@ -22,3 +22,11 @@ base64 = "0.22"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+
+# Each worktree has its own target directory, so keep debug builds small.
+# Backtraces still show file and line numbers for this crate.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
