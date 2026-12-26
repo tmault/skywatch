@@ -1,10 +1,12 @@
 mod adapters;
+mod patch;
 mod gzip;
 mod platform;
 mod seed;
 mod time;
 mod theme;
 mod usage;
+mod viewers;
 mod world;
 mod ws;
 
@@ -40,6 +42,9 @@ async fn main() {
     let world: SharedWorld = Arc::new(Mutex::new(World::new()));
     // Keep no receiver here: the ticker skips building frames while none exist.
     let (deltas, _) = broadcast::channel::<String>(BROADCAST_CAPACITY);
+    let patches = Arc::new(patch::PatchFeed::new(BROADCAST_CAPACITY));
+    let (results, _) = broadcast::channel::<String>(BROADCAST_CAPACITY);
+    let viewers = Arc::new(viewers::Viewers::default());
     let (adapter_tx, mut adapter_rx) = mpsc::channel(ADAPTER_CHANNEL_BUFFER);
 
     // Demo mode: seed a fixed cast and run the scripted state machine.
@@ -65,11 +70,12 @@ async fn main() {
             Arc::clone(&world),
             adapter_rx,
             config,
-            deltas.clone(),
+            results.clone(),
+            Arc::clone(&viewers),
         ));
         tracing::info!("OpenCode adapter enabled");
     } else if driver == adapters::config::Driver::T3 {
-        tokio::spawn(adapters::t3::run(Arc::clone(&world), adapter_rx));
+        tokio::spawn(adapters::t3::run(Arc::clone(&world), adapter_rx, Arc::clone(&viewers)));
         tracing::info!("t3 adapter enabled");
     } else if demo_mode {
         {
@@ -93,15 +99,16 @@ async fn main() {
         tokio::spawn(async move { while adapter_rx.recv().await.is_some() {} });
     }
 
-    // Sim ticker: advance the world at 20 Hz and broadcast full snapshots to any clients.
+    // Sim ticker: advance the world at 20 Hz and broadcast frames to any clients.
     {
         let world = Arc::clone(&world);
         let deltas = deltas.clone();
+        let patches = Arc::clone(&patches);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(TICK_INTERVAL);
             loop {
                 interval.tick().await;
-                if let Some(frame) = ws::tick(&world, &deltas, TICK_INTERVAL.as_secs_f32()).await {
+                if let Some(frame) = ws::tick(&world, &deltas, &patches, TICK_INTERVAL.as_secs_f32()).await {
                     // Fails only if the last client just left.
                     let _ = deltas.send(frame);
                 }
@@ -124,7 +131,10 @@ async fn main() {
             world,
             demo: !live_mode && demo_mode,
             deltas,
+            patches,
+            results,
             adapter_tx,
+            viewers,
         })
         .fallback(static_files(&web_dir));
 

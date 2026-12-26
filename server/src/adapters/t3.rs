@@ -16,16 +16,18 @@ use crate::world::wrap_centered;
 #[cfg(test)]
 use crate::world::{Aircraft, Kind, ModelClass, State, World, HOME_GATES, RUNWAY_THRESHOLD};
 use crate::world::{Airport, SATELLITE_SLOTS};
+use crate::viewers::{Viewers, UNWATCHED};
 use crate::ws::{ClientFrame, SharedWorld};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
-/// Poll interval for the thread list & subagents.
-const POLL_INTERVAL: Duration = Duration::from_secs(3);
+/// How long a poll waits for linked devices before showing what it has.
+const PEER_PATIENCE: Duration = Duration::from_secs(1);
 /// Least time between reachability probes through the T3 CLI. While the answer stays
 /// the same the wait doubles, up to [`PROBE_BACKOFF`].
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
@@ -218,12 +220,13 @@ fn poll_subagents(parent_thread_ids: &HashSet<String>, now: i64) -> Vec<ChildEnt
         .collect()
 }
 
-/// Query recent active (non-deleted, non-archived, non-settled) threads across
-/// all projects from SQLite (fast), or fall back to `t3 thread list --json`.
-/// Also returns the set of recently done/archived/deleted thread IDs so any
-/// aircraft already in the world can taxi out, take off, and fly away forever.
-fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
-    let active_sql = "SELECT t.thread_id, t.title, t.updated_at,
+/// Recent top-level threads that are not settled, archived or deleted. T3's
+/// database holds every thread ever run, so this must not read them all:
+/// - The inner filter spells its expressions exactly as T3's own indexes do, which
+///   lets SQLite answer it from an index without opening each thread's payload.
+/// - A unary `+` keeps SQLite off the per-run index of `turn_items`. A long run can
+///   have over a thousand items, but few errors or tool calls still waiting.
+const ACTIVE_THREADS_SQL: &str = "SELECT t.thread_id, t.title, t.updated_at,
                p.title AS project,
                json_extract(t.payload_json, '$.modelSelection.model') AS model,
                r.run_id AS latest_run_id,
@@ -269,7 +272,7 @@ fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
                )) AS background_tasks,
                (r.status = 'running' AND EXISTS (
                    SELECT 1 FROM orchestration_v2_projection_turn_items wi
-                   WHERE wi.run_id = r.run_id AND wi.type = 'dynamic_tool'
+                   WHERE wi.thread_id = t.thread_id AND +wi.run_id = r.run_id AND wi.type = 'dynamic_tool'
                      AND wi.status IN ('pending', 'running', 'waiting')
                      AND (json_extract(wi.payload_json, '$.toolName') GLOB '*t3_thread_wait'
                           OR (json_extract(wi.payload_json, '$.toolName') GLOB '*delegate_task'
@@ -284,7 +287,9 @@ fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
                     THEN COALESCE(json_extract(i.payload_json, '$.failure.code'), '')
                END AS usage_limit_code,
                json_extract(t.payload_json, '$.delegatedFrom.threadId') AS delegated_from
-               FROM orchestration_v2_projection_threads t
+               FROM (SELECT thread_id, title, updated_at, project_id,
+                            CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS payload_json
+                     FROM orchestration_v2_projection_threads) t
                LEFT JOIN projection_projects p ON p.project_id = t.project_id
                LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
                    SELECT run_id FROM orchestration_v2_projection_runs
@@ -292,21 +297,28 @@ fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
                    ORDER BY (completed_at IS NULL) DESC, ordinal DESC LIMIT 1)
                LEFT JOIN orchestration_v2_projection_turn_items i ON i.turn_item_id = (
                    SELECT turn_item_id FROM orchestration_v2_projection_turn_items
-                   WHERE run_id = r.run_id AND type = 'error'
-                   ORDER BY ordinal DESC LIMIT 1)
-               WHERE t.deleted_at IS NULL \
-                 AND t.archived_at IS NULL \
-                 AND json_extract(t.payload_json, '$.archivedAt') IS NULL \
-                 AND ( \
-                   (json_extract(t.payload_json, '$.settledAt') IS NULL \
-                    AND COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') != 'settled') \
-                   OR COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') = 'unsettled' \
-                 ) \
-                 AND (json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL \
-                      OR json_extract(t.payload_json, '$.lineage.relationshipToParent') != 'subagent') \
+                   WHERE thread_id = t.thread_id AND type = 'error' AND +run_id = r.run_id
+                   ORDER BY +ordinal DESC LIMIT 1)
+               WHERE t.thread_id IN (
+                   SELECT thread_id FROM orchestration_v2_projection_threads
+                   WHERE deleted_at IS NULL AND archived_at IS NULL
+                     AND ((CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledAt') END IS NULL
+                           AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END, '') != 'settled')
+                          OR CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.settledOverride') END = 'unsettled')
+                     AND COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.relationshipToParent') END, '') != 'subagent')
+                 AND json_extract(t.payload_json, '$.archivedAt') IS NULL
                ORDER BY t.updated_at DESC LIMIT 60;";
-    if let Some(entries) = t3_store::query(active_sql, None) {
-        return Some((entries, poll_done_or_archived_ids().unwrap_or_default()));
+
+/// Query recent active (non-deleted, non-archived, non-settled) threads across
+/// all projects from SQLite (fast), or fall back to `t3 thread list --json`.
+/// Also returns which threads in `seen` (see [`newly_done`]) are now
+/// done/archived/deleted, so any aircraft already in the world can taxi out,
+/// take off, and fly away forever.
+fn poll_threads(remote::Cache { seen, landing, .. }: &mut remote::Cache) -> Option<(Vec<SessionEntry>, HashSet<String>)> {
+    if let Some(entries) = t3_store::query::<SessionEntry>(ACTIVE_THREADS_SQL, None) {
+        // Active threads are still current if the separate departure lookup fails.
+        let done = newly_done(seen, landing, &entries, |ids| t3_store::query(DONE_THREADS_SQL, Some(ids)));
+        return Some((entries, done));
     }
 
     let raw = run_t3(&["thread", "list", "--json"])?;
@@ -326,23 +338,49 @@ fn poll_threads() -> Option<(Vec<SessionEntry>, HashSet<String>)> {
             .map(|show| show.thread.pending_request_count)
             .unwrap_or(0);
     }
+    seen.retain(|id| landing.contains(id));
+    seen.extend(entries.iter().map(|e| e.thread_id.clone()));
     Some((entries, done_or_archived))
 }
 
-/// Query recently settled (marked done), archived, or deleted thread IDs from SQLite.
-fn poll_done_or_archived_ids() -> Option<HashSet<String>> {
-    let sql = "SELECT t.thread_id \
-               FROM orchestration_v2_projection_threads t \
-               WHERE t.deleted_at IS NOT NULL \
-                  OR t.archived_at IS NOT NULL \
-                  OR json_extract(t.payload_json, '$.archivedAt') IS NOT NULL \
-                  OR (COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') != 'unsettled' \
-                      AND (json_extract(t.payload_json, '$.settledAt') IS NOT NULL \
-                           OR COALESCE(json_extract(t.payload_json, '$.settledOverride'), '') = 'settled')) \
-               ORDER BY COALESCE(t.deleted_at, t.archived_at, json_extract(t.payload_json, '$.archivedAt'), json_extract(t.payload_json, '$.settledAt'), t.updated_at) DESC \
-               LIMIT 200;";
-    let rows: Vec<ThreadIdRow> = t3_store::query(sql, None)?;
-    Some(rows.into_iter().map(|r| r.thread_id).collect())
+/// Which of the thread IDs in `?1` are settled (marked done), archived or deleted.
+const DONE_THREADS_SQL: &str = "SELECT t.thread_id
+               FROM orchestration_v2_projection_threads t
+               WHERE t.thread_id IN (SELECT value FROM json_each(?1))
+                 AND (t.deleted_at IS NOT NULL
+                  OR t.archived_at IS NOT NULL
+                  OR (CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.archivedAt') END) IS NOT NULL
+                  OR (COALESCE((CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledOverride') END), '') != 'unsettled'
+                      AND ((CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledAt') END) IS NOT NULL
+                           OR COALESCE((CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.settledOverride') END), '') = 'settled')));";
+
+/// Threads in `seen` that are done now. Only threads active in the last poll, or whose
+/// aircraft is still `landing`, can own one that has to depart: any other aircraft goes
+/// as soon as its thread leaves the list. `seen` keeps just those, so it stays small
+/// and the rest of T3's history is never looked at.
+fn newly_done(
+    seen: &mut HashSet<String>,
+    landing: &HashSet<String>,
+    active: &[SessionEntry],
+    query: impl FnOnce(&str) -> Option<Vec<ThreadIdRow>>,
+) -> HashSet<String> {
+    let active: HashSet<&str> = active.iter().map(|e| e.thread_id.as_str()).collect();
+    // Sorted so the same threads are recognised as the same query next poll.
+    let mut gone: Vec<&str> = seen.iter().map(String::as_str).filter(|id| !active.contains(id)).collect();
+    gone.sort_unstable();
+    let done = if gone.is_empty() {
+        Vec::new()
+    } else {
+        // On failure keep the previous snapshot intact so the next poll retries.
+        let Some(rows) = query(&serde_json::to_string(&gone).expect("strings serialize")) else {
+            return HashSet::new();
+        };
+        rows
+    };
+    let done: HashSet<String> = done.into_iter().map(|r| r.thread_id).collect();
+    seen.retain(|id| landing.contains(id) && !done.contains(id));
+    seen.extend(active.into_iter().map(str::to_owned));
+    done
 }
 
 /// All external data collected outside the world mutex so I/O never stalls the
@@ -420,6 +458,37 @@ fn extract_peer_threads(
     (entries, done_or_archived, subagents)
 }
 
+// Allow both 30-second listing phases plus session setup and reconnection.
+const PEER_DEADLINE: Duration = Duration::from_secs(120);
+type PeerTask = tokio::task::JoinHandle<Option<Vec<remote::Peer>>>;
+
+/// A poll of the linked devices that may outlast several local polls, so a device
+/// that hangs cannot hold back the others.
+#[derive(Default)]
+struct PeerPoll {
+    running: Option<PeerTask>,
+    started: bool,
+}
+impl PeerPoll {
+    async fn bounded(request: impl std::future::Future<Output = Option<Vec<remote::Peer>>>) -> Option<Vec<remote::Peer>> {
+        tokio::time::timeout(PEER_DEADLINE, request).await.unwrap_or_default()
+    }
+
+    /// Continue the running poll or start one, then return the peers to show: fresh
+    /// ones, or the last known ones if it needs longer. Give the first poll up to ten seconds
+    /// to place existing remote threads before switching to short waits.
+    async fn next(&mut self, cache: &mut remote::Cache, start: impl FnOnce() -> PeerTask) -> Vec<remote::Peer> {
+        let poll = self.running.get_or_insert_with(start);
+        let patience = if self.started { PEER_PATIENCE } else { Duration::from_secs(10) };
+        self.started = true;
+        let Ok(result) = tokio::time::timeout(patience, poll).await else {
+            return cache.known();
+        };
+        self.running = None;
+        cache.merge(result.ok().flatten().unwrap_or_default())
+    }
+}
+
 /// Partition top-level threads into airborne, taxiway-ready, and gate-parked
 /// pools respecting each airport's physical ground capacity.
 /// Fetch airports, threads, pending-request counts, and sub-agents off-lock.
@@ -427,14 +496,16 @@ fn fetch_poll_data(
     home_name: &str,
     reachability: &HashMap<String, bool>,
     cache: &mut remote::Cache,
+    peer_poll: &mut PeerPoll,
     last_local_jobs: &mut Vec<scheduled::JobEntry>,
+    with_tasks: bool,
 ) -> Option<(PollData, Vec<scheduled::JobEntry>)> {
     let local_environment_id = state_dir()
         .and_then(|dir| std::fs::read_to_string(dir.join("environment-id")).ok())
         .map(|id| id.trim().to_owned())
         .filter(|id| !id.is_empty());
     let mut airports = discover_airports_fast(home_name, reachability);
-    let local_poll = poll_threads();
+    let local_poll = poll_threads(cache);
     if let Some(home) = airports.first_mut() {
         home.online = local_poll.is_some();
     }
@@ -461,22 +532,18 @@ fn fetch_poll_data(
     let linger = subagent_linger_secs();
     let mut all_subagents = poll_subagents(&local_ids, now);
 
-    // Linked devices' scheduled tasks change slowly and cost one MCP call per
-    // project, so they ride along on every fifth poll; the cache keeps them between.
-    static POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let with_tasks = POLLS
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        .is_multiple_of(5);
-    let updates = tokio::runtime::Handle::current()
-        .block_on(t3_mcp::poll(with_tasks))
-        .unwrap_or_default();
+    let runtime = tokio::runtime::Handle::current();
+    let peers = runtime.block_on(peer_poll.next(cache, || {
+        let runtime = runtime.clone();
+        tokio::task::spawn_blocking(move || runtime.block_on(PeerPoll::bounded(t3_mcp::poll(with_tasks))))
+    }));
     // Scheduled jobs: a failed local read keeps the last known jobs.
     if let Some(local_jobs) = scheduled::poll_local_tasks() {
         *last_local_jobs = local_jobs;
     }
     let mut jobs = last_local_jobs.clone();
     jobs.extend(scheduled::poll_os_jobs());
-    for peer in cache.merge(updates) {
+    for peer in peers {
         if let Some(ap) = airports.iter_mut().find(|a| a.id == peer.environment_id) {
             ap.online = peer.online;
         }
@@ -505,10 +572,31 @@ fn fetch_poll_data(
     ))
 }
 
+/// Decides which polls also list linked devices' scheduled tasks. They change slowly
+/// and cost one MCP call per project; the cache keeps them between listings.
+#[derive(Default)]
+struct TaskRefresh {
+    listed: Option<tokio::time::Instant>,
+    polls_since: u32,
+}
+impl TaskRefresh {
+    /// Whether the poll starting at `now` should list them: every fifth poll, after a
+    /// `quiet` spell, and whenever the last listing began a whole idle gap ago. The
+    /// last rule covers idle polls so slow that little of the gap was spent waiting.
+    fn due(&mut self, now: tokio::time::Instant, quiet: bool) -> bool {
+        self.polls_since += 1;
+        let due = quiet || self.polls_since >= 5 || self.listed.is_none_or(|last| now - last >= UNWATCHED);
+        if due {
+            *self = Self { listed: Some(now), polls_since: 0 };
+        }
+        due
+    }
+}
+
 /// Move an already-placed ground aircraft to its newly assigned slot by
 /// taxiing it along the painted routes — a poll must never copy its
 /// coordinates (that is how queued planes used to teleport).
-pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
+pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>, viewers: Arc<Viewers>) {
     let home_name = local_device_name();
     let mut callsigns = Callsigns::default();
     let mut taxiway_cs = TaxiwayCallsigns::default();
@@ -525,33 +613,46 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
 
     // Channel for background poll results so polling never blocks client frames or sim ticks.
     let (poll_tx, mut poll_rx) = mpsc::channel::<(PollData, Vec<scheduled::JobEntry>)>(2);
+    // Threads whose aircraft is landing, for the poller.
+    let (landing_tx, landing) = tokio::sync::watch::channel(HashSet::new());
     {
         let home_clone = home_name.clone();
         tokio::spawn(async move {
             let mut probes = Probes::default();
             let mut cache = remote::Cache::default();
+            let mut peer_poll = PeerPoll::default();
             let mut jobs = Vec::new();
+            let mut tasks = TaskRefresh::default();
+            let mut quiet = false;
             loop {
+                cache.landing = landing.borrow().clone();
+                let started = tokio::time::Instant::now();
+                let with_tasks = peer_poll.running.is_none() && tasks.due(started, quiet);
                 let hn = home_clone.clone();
                 let snap_reach = probes.known.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    let data = fetch_poll_data(&hn, &snap_reach, &mut cache, &mut jobs);
-                    (data, cache, jobs)
+                    // Return the in-flight peer handle even if local polling panics.
+                    let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fetch_poll_data(&hn, &snap_reach, &mut cache, &mut peer_poll, &mut jobs, with_tasks)
+                    }));
+                    (data, cache, peer_poll, jobs)
                 })
                 .await;
                 let res = match res {
-                    Ok((data, next_cache, next_jobs)) => {
+                    Ok((data, next_cache, next_peer_poll, next_jobs)) => {
                         cache = next_cache;
+                        peer_poll = next_peer_poll;
                         jobs = next_jobs;
-                        Ok(data)
+                        data.ok().flatten()
                     }
-                    Err(e) => {
+                    Err(_) => {
                         cache = remote::Cache::default();
+                        peer_poll = PeerPoll::default();
                         jobs = Vec::new();
-                        Err(e)
+                        None
                     }
                 };
-                if let Ok(Some(data)) = res {
+                if let Some(data) = res {
                     let needed = needs_probe(&data.0.airports, &cache);
                     probes.step(needed, || tokio::task::spawn_blocking(probe_environment_reachability)).await;
                     if poll_tx.send(data).await.is_err() {
@@ -560,7 +661,7 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                 } else {
                     tracing::warn!("t3 poll failed; keeping world as-is");
                 }
-                tokio::time::sleep(POLL_INTERVAL).await;
+                quiet = viewers.next_poll(started, tokio::time::Instant::now()).await;
             }
         });
     }
@@ -580,6 +681,7 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
                     &mut wingmen,
                     &mut runway,
                 );
+                landing_tx.send_replace(runway.arrivals.keys().cloned().collect());
                 scheduled::apply_jobs(&mut w, &home_name, local_environment.as_deref(), jobs, &mut reapers, unix_now());
                 for (cs, what) in &events {
                     tracing::info!(callsign = cs, what, "t3 aircraft update");
@@ -673,6 +775,240 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>) {
 mod tests {
     use super::*;
 
+    /// A database with T3's tables, the index the thread query relies on, and one
+    /// thread per `(id, columns, payload)`.
+    fn thread_db(threads: &[(&str, &str, &str)]) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let json = |path: &str| format!("CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '{path}') END");
+        db.execute_batch(&format!(
+            "CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT);
+             CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, title TEXT,
+               updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+             CREATE INDEX settled ON orchestration_v2_projection_threads(project_id, deleted_at, archived_at, thread_id, {}, {}, {});
+             CREATE TABLE orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER,
+               status TEXT, provider TEXT, completed_at TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_runtime_requests (thread_id TEXT, kind TEXT, resolved_at TEXT, created_at TEXT);
+             CREATE TABLE orchestration_v2_projection_provider_threads (thread_id TEXT, provider_thread_id TEXT, payload_json TEXT);
+             CREATE TABLE orchestration_v2_projection_turn_items (turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT,
+               ordinal INTEGER, type TEXT, status TEXT, payload_json TEXT);
+             CREATE INDEX items_run ON orchestration_v2_projection_turn_items(run_id, ordinal);
+             CREATE INDEX items_thread ON orchestration_v2_projection_turn_items(thread_id, ordinal);
+             CREATE INDEX items_type ON orchestration_v2_projection_turn_items(thread_id, type, status);",
+            json("$.lineage.relationshipToParent"), json("$.settledOverride"), json("$.settledAt"),
+        ))
+        .unwrap();
+        for (id, column, payload) in threads {
+            db.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?1, 'p', ?1, ?1, NULL, NULL, ?2)", [id, payload]).unwrap();
+            if !column.is_empty() {
+                db.execute(&format!("UPDATE orchestration_v2_projection_threads SET {column} = 'x' WHERE thread_id = ?1"), [id]).unwrap();
+            }
+        }
+        db
+    }
+
+    fn ids(db: &rusqlite::Connection, sql: &str, param: Option<&str>) -> Vec<String> {
+        let mut stmt = db.prepare(sql).unwrap();
+        let rows = stmt.query_map(rusqlite::params_from_iter(param), |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    #[test]
+    fn every_top_level_thread_is_either_active_or_done() {
+        let db = thread_db(&[
+            ("a-plain", "", "{}"),
+            ("b-reopened", "", r#"{"settledAt":"x","settledOverride":"unsettled"}"#),
+            ("c-fork", "", r#"{"lineage":{"relationshipToParent":"fork"}}"#),
+            ("d-settled", "", r#"{"settledAt":"x"}"#),
+            ("e-marked-done", "", r#"{"settledOverride":"settled"}"#),
+            ("f-archived", "archived_at", "{}"),
+            ("g-archived-in-payload", "", r#"{"archivedAt":"x"}"#),
+            ("h-deleted", "deleted_at", "{}"),
+            ("i-subagent", "", r#"{"lineage":{"relationshipToParent":"subagent"}}"#),
+        ]);
+        let active = ids(&db, ACTIVE_THREADS_SQL, None);
+        assert_eq!(active, ["c-fork", "b-reopened", "a-plain"], "newest first");
+        let all = serde_json::to_string(&ids(&db, "SELECT thread_id FROM orchestration_v2_projection_threads", None)).unwrap();
+        let mut done = ids(&db, DONE_THREADS_SQL, Some(&all));
+        done.sort();
+        assert_eq!(done, ["d-settled", "e-marked-done", "f-archived", "g-archived-in-payload", "h-deleted"]);
+        assert_eq!(ids(&db, DONE_THREADS_SQL, Some(r#"["a-plain","d-settled"]"#)), ["d-settled"], "only the threads asked about");
+    }
+
+    #[test]
+    fn malformed_thread_payload_does_not_hide_other_departures() {
+        let db = thread_db(&[("broken", "", "{"), ("done", "archived_at", "{}"), ("valid", "", "{}")]);
+        assert_eq!(ids(&db, ACTIVE_THREADS_SQL, None), ["valid", "broken"]);
+        assert_eq!(ids(&db, DONE_THREADS_SQL, Some(r#"["broken","done"]"#)), ["done"]);
+    }
+
+    #[test]
+    fn only_the_latest_run_reports_its_error_and_wait() {
+        let db = thread_db(&[("t", "", "{}")]);
+        db.execute_batch(
+            r#"INSERT INTO orchestration_v2_projection_runs VALUES
+                 ('old', 't', 1, 'failed', 'x', 'x', '{}'), ('new', 't', 2, 'running', 'x', NULL, '{}');
+               INSERT INTO orchestration_v2_projection_turn_items VALUES
+                 ('1', 't', 'old', 1, 'error', 'failed', '{"failure":{"class":"usage_limit","code":"old"}}'),
+                 ('2', 't', 'old', 2, 'dynamic_tool', 'running', '{"toolName":"t3_thread_wait"}');"#,
+        )
+        .unwrap();
+        let read = || -> (Option<String>, bool) {
+            db.query_row(ACTIVE_THREADS_SQL, [], |row| Ok((row.get("usage_limit_code")?, row.get("blocked_on_thread_wait")?))).unwrap()
+        };
+        assert_eq!(read(), (None, false), "an earlier run's error and wait are over");
+        db.execute_batch(
+            r#"INSERT INTO orchestration_v2_projection_turn_items VALUES
+                 ('3', 't', 'new', 3, 'error', 'failed', '{"failure":{"class":"usage_limit","code":"first"}}'),
+                 ('4', 't', 'new', 4, 'error', 'failed', '{"failure":{"class":"usage_limit","code":"last"}}'),
+                 ('5', 't', 'new', 5, 'dynamic_tool', 'running', '{"toolName":"mcp__t3-code__t3_thread_wait"}');"#,
+        )
+        .unwrap();
+        assert_eq!(read(), (Some("last".into()), true));
+    }
+
+    #[test]
+    fn the_thread_query_opens_only_the_payloads_and_items_it_needs() {
+        let db = thread_db(&[]);
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {ACTIVE_THREADS_SQL}")).unwrap();
+        let plan: Vec<String> = stmt.query_map([], |row| row.get(3)).unwrap().map(Result::unwrap).collect();
+        let uses = |part: &str| plan.iter().any(|step| step.contains(part));
+        assert!(uses("USING COVERING INDEX settled"), "{plan:#?}");
+        assert!(!uses("items_run"), "a long run must not be walked: {plan:#?}");
+        assert!(!uses("SCAN t "), "{plan:#?}");
+    }
+
+    #[test]
+    fn departures_are_looked_up_only_for_threads_seen_before() {
+        let entries = |ids: &[&str]| ids.iter().map(|id| make_entry(id, id, "idle")).collect::<Vec<_>>();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut seen = HashSet::new();
+        let mut poll = |active: &[&str]| {
+            newly_done(&mut seen, &HashSet::new(), &entries(active), |ids| {
+                asked.borrow_mut().push(ids.to_owned());
+                Some(if ids.contains('b') { vec![ThreadIdRow { thread_id: "b".into() }] } else { vec![] })
+            })
+        };
+        assert!(poll(&["b", "a"]).is_empty());
+        assert!(poll(&["a", "b"]).is_empty());
+        assert!(asked.borrow().is_empty(), "nothing is asked while everything stays active");
+        assert_eq!(poll(&["a"]), HashSet::from(["b".to_string()]));
+        assert!(poll(&["c"]).is_empty(), "a departure is reported once");
+        assert!(poll(&["b", "c"]).is_empty(), "reopened");
+        assert_eq!(poll(&["c"]), HashSet::from(["b".to_string()]), "and done again");
+        assert_eq!(*asked.borrow(), [r#"["b"]"#, r#"["a"]"#, r#"["b"]"#]);
+    }
+
+    #[test]
+    fn failed_departure_lookup_returns_no_departures_and_retries() {
+        let mut seen = HashSet::from(["old".to_owned()]);
+        let active = [make_entry("new", "new", "idle")];
+        let landing = HashSet::new();
+        assert!(newly_done(&mut seen, &landing, &active, |_| None).is_empty());
+        assert_eq!(seen, HashSet::from(["old".to_owned()]));
+        let done = newly_done(&mut seen, &landing, &active, |ids| {
+            assert_eq!(ids, r#"["old"]"#);
+            Some(vec![ThreadIdRow { thread_id: "old".into() }])
+        });
+        assert_eq!(done, HashSet::from(["old".to_owned()]));
+        assert_eq!(seen, HashSet::from(["new".to_owned()]));
+    }
+
+    #[test]
+    fn unfinished_threads_that_leave_the_list_are_forgotten_unless_landing() {
+        let landing = HashSet::from(["batch 0, thread 3".to_string()]);
+        let mut seen = HashSet::new();
+        for batch in 0..31 {
+            let active: Vec<_> = (0..60).map(|i| make_entry(&format!("batch {batch}, thread {i}"), "t", "idle")).collect();
+            let done = newly_done(&mut seen, &landing, &active, |ids| {
+                let asked: Vec<String> = serde_json::from_str(ids).unwrap();
+                assert!(asked.len() <= 61, "{} threads looked up", asked.len());
+                assert!(asked.contains(&"batch 0, thread 3".to_string()), "its aircraft can still depart");
+                Some(vec![])
+            });
+            assert!(done.is_empty());
+        }
+        assert_eq!(seen.len(), 61);
+    }
+
+    /// Which of `polls` consecutive polls, each taking `secs`, list scheduled tasks.
+    async fn polls_with_tasks(viewers: &Viewers, secs: u64, polls: usize) -> Vec<bool> {
+        let mut tasks = TaskRefresh::default();
+        let (mut quiet, mut listed) = (false, Vec::new());
+        for _ in 0..polls {
+            let started = tokio::time::Instant::now();
+            listed.push(tasks.due(started, quiet));
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            quiet = viewers.next_poll(started, tokio::time::Instant::now()).await;
+        }
+        listed
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_idle_poll_lists_scheduled_tasks_however_slow_the_last_one_was() {
+        for secs in [0, 44, 46, 49, 57, 59, 70] {
+            assert_eq!(polls_with_tasks(&Viewers::default(), secs, 4).await, [true; 4], "polls of {secs} s");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watched_polls_list_scheduled_tasks_every_fifth_time() {
+        let viewers = Arc::new(Viewers::default());
+        let _viewer = viewers.join();
+        let every_fifth = [true, false, false, false, false, true, false];
+        assert_eq!(polls_with_tasks(&viewers, 0, 7).await, every_fifth);
+        assert_eq!(polls_with_tasks(&viewers, 8, 7).await, every_fifth, "slow polls are not made slower");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_peer_poll_is_reused_until_it_finishes() {
+        let answer = |millis, online| async move {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            Some(vec![remote::Peer { environment_id: "a".into(), online, threads: Some(vec![]), ..Default::default() }])
+        };
+        let mut cache = remote::Cache::default();
+        let mut poll = PeerPoll::default();
+        let started = tokio::time::Instant::now();
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(8000, true)))).await[0].online);
+        assert_eq!(started.elapsed().as_secs(), 8);
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(2500, false)))).await[0].online);
+        assert!(poll.running.is_some());
+        assert!(poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert_eq!(started.elapsed().as_secs(), 10);
+        assert!(!poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert!(poll.running.is_none());
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(0, true)))).await[0].online);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_poll_expires_and_allows_retry() {
+        let mut cache = remote::Cache::default();
+        let peer = || remote::Peer { environment_id: "a".into(), online: true, threads: Some(vec![]), ..Default::default() };
+        cache.merge(vec![peer()]);
+        let mut poll = PeerPoll::default();
+        let start = tokio::time::Instant::now();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { rx.await.unwrap(); None }))).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        poll.next(&mut cache, || panic!("duplicate poll")).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(10) + PEER_PATIENCE);
+        tokio::time::sleep_until(start + PEER_DEADLINE + PEER_PATIENCE).await;
+        assert!(tx.is_closed(), "the stalled request was dropped");
+        assert!(!poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert!(poll.running.is_none());
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { Some(vec![peer()]) }))).await[0].online);
+    }
+
+    #[tokio::test]
+    async fn a_crashed_device_poll_counts_as_a_failed_one() {
+        let mut cache = remote::Cache::default();
+        let mut poll = PeerPoll::default();
+        let peer = remote::Peer { environment_id: "a".into(), online: true, threads: Some(vec![serde_json::json!({"threadId": "t"})]), ..Default::default() };
+        poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { Some(vec![peer]) }))).await;
+        let failed = poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async { panic!("poll crashed") }))).await;
+        assert!(!failed[0].online);
+        assert_eq!(failed[0].threads.as_ref().unwrap().len(), 1, "threads are never dropped");
+    }
+
     #[test]
     fn the_cli_is_probed_only_for_linked_devices_mcp_has_not_reported() {
         let peer = |id: &str, online| remote::Peer {
@@ -712,7 +1048,7 @@ mod tests {
                     tokio::spawn(async move { HashMap::from([("a".to_string(), online)]) })
                 })
                 .await;
-            tokio::time::sleep(POLL_INTERVAL).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
         assert_eq!(started[..7], [0, 1, 3, 7, 15, 31, 47], "1, 2, 4, 8, then every 16 minutes");
         let changed = started.iter().position(|at| *at >= 120).unwrap();
@@ -746,7 +1082,7 @@ mod tests {
                 })
                 .await;
             assert!(probes.known.is_empty(), "the first answer is out of date");
-            tokio::time::sleep(POLL_INTERVAL).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
         assert_eq!(started.len(), 2);
         assert!(started[1] >= 200, "the second waits for the first to exit: {started:?}");
