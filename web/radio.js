@@ -34,6 +34,7 @@ let onReject = null;
 let currentRequest = null;
 let drawnLog = null; // aircraft id and message count the log currently shows
 
+/** `send`, `approve` and `reject` return whether the action could be sent. */
 export function setupRadio({ send, approve, reject, close }) {
   onSend = send;
   onApprove = approve;
@@ -228,12 +229,19 @@ function renderLog() {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
+function reportUnsent(id) {
+  appendHistory(id, 'error', 'not sent, still reconnecting. Try again in a moment.');
+}
+
 function submit() {
   const text = textEl.value.trim();
   if (!text || selectedId === null || !onSend || inputRowEl?.hidden) return;
-  onSend(selectedId, text);
-  appendHistory(selectedId, 'You', text);
-  textEl.value = '';
+  if (onSend(selectedId, text)) {
+    appendHistory(selectedId, 'You', text);
+    textEl.value = '';
+  } else {
+    reportUnsent(selectedId);
+  }
   textEl.focus();
 }
 
@@ -247,12 +255,13 @@ textEl.addEventListener('keydown', (ev) => {
 
 approveBtn.addEventListener('click', () => {
   if (selectedId === null || !onApprove) return;
-  appendHistory(selectedId, 'You', 'approval requested.');
-  onApprove(selectedId, currentRequest);
+  if (onApprove(selectedId, currentRequest)) appendHistory(selectedId, 'You', 'approval requested.');
+  else reportUnsent(selectedId);
 });
 
 rejectBtn.addEventListener('click', () => {
-  if (selectedId !== null && onReject && currentRequest) onReject(selectedId, currentRequest);
+  if (selectedId === null || !onReject || !currentRequest) return;
+  if (!onReject(selectedId, currentRequest)) reportUnsent(selectedId);
 });
 
 closeBtn.addEventListener('click', () => closeRadio());
