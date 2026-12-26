@@ -28,6 +28,7 @@ import { batchStatic } from './batch.js';
 import { keepConnected } from './connection.js';
 import { createAirframe } from './airframe.js';
 import { cacheStaticShadows } from './shadow-cache.js';
+import { createWorldFeed } from './world-patch.js';
 import { createThemeState } from './theme-state.js';
 import { createEnvironment } from './environment.js';
 import { setupThemePicker } from './theme-picker.js';
@@ -2010,7 +2011,8 @@ setupRadio({
 
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws = new WebSocket(`${proto}//${location.host}/ws?patch=1`);
+  const nextWorld = createWorldFeed();
 
   ws.addEventListener('open', () => {
     statusEl.textContent = 'connected';
@@ -2023,8 +2025,8 @@ function connect() {
       appendHistory(frame.aircraft_id, frame.ok ? 'backend' : 'error', frame.message);
       return;
     }
-    if (frame.type !== 'snapshot' && frame.type !== 'delta') return;
-    applySnapshot(frame.snapshot);
+    const snapshot = nextWorld(frame);
+    if (snapshot) applySnapshot(snapshot);
   });
   return ws;
 }

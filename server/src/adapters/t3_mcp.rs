@@ -14,11 +14,15 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::timeout};
 
 const PROTOCOL: &str = "2025-06-18";
 /// Requests in flight per device while listing scheduled tasks.
 const TASK_CONCURRENCY: usize = 4;
+/// Longest time for each half of one device's poll: its threads, then its scheduled
+/// tasks. Requests time out on their own, but a device that keeps answering slowly
+/// could otherwise hold up the others, and look online on old data, for good.
+const DEVICE_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 #[derive(Debug)]
 enum Error {
@@ -277,8 +281,8 @@ impl Client {
         if !peer.online {
             return Some(peer);
         }
-        let (projects, threads) = future::join(self.projects(id), self.threads(id)).await;
-        let Ok(mut threads) = threads else {
+        let listing = timeout(DEVICE_LIMIT, future::join(self.projects(id), self.threads(id))).await;
+        let Ok((projects, Ok(mut threads))) = listing else {
             peer.online = false;
             return Some(peer);
         };
@@ -292,7 +296,8 @@ impl Client {
                 }
             }
             if with_tasks {
-                peer.scheduled_tasks = self.scheduled_tasks(id, &projects).await.ok();
+                let tasks = timeout(DEVICE_LIMIT, self.scheduled_tasks(id, &projects)).await;
+                peer.scheduled_tasks = tasks.ok().and_then(Result::ok);
             }
         }
         peer.threads = Some(threads);
@@ -428,10 +433,17 @@ mod tests {
         fail_tasks: bool,
         drop_send: bool,
         stuck_cursor: bool,
+        /// Adds a second reachable device that never answers this tool.
+        hangs_on: &'static str,
     }
     type Shared = Arc<StdMutex<Fake>>;
 
     async fn serve(State(fake): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> axum::response::Response {
+        let hangs_on = fake.lock().unwrap().hangs_on;
+        let call = &body["params"];
+        if call["arguments"]["environmentId"] == "anon-slow" && call["name"] == hangs_on {
+            std::future::pending::<()>().await;
+        }
         let mut fake = fake.lock().unwrap();
         let method = body["method"].as_str().unwrap().to_owned();
         assert_eq!(headers["authorization"], "Bearer anon-token");
@@ -450,6 +462,9 @@ mod tests {
         let (tool, args) = (body["params"]["name"].as_str().unwrap(), &body["params"]["arguments"]);
         fake.calls.push(tool.to_owned());
         let content = match tool {
+            "t3_environment_links" if !fake.hangs_on.is_empty() => json!({"links": [
+                {"environmentId": "anon-slow", "label": "Slow", "status": "reachable"},
+                {"environmentId": "anon-env", "label": "Anon", "status": "reachable"}]}),
             "t3_environment_links" => json!({"links": [
                 {"environmentId": "anon-env", "label": "Anon", "status": "reachable"},
                 {"environmentId": "anon-off", "label": "Asleep", "status": "offline"}]}),
@@ -518,6 +533,18 @@ mod tests {
         let peers = Link::default().poll(settings, true).await.unwrap();
         assert!(peers[0].online && peers[0].threads.is_some());
         assert!(peers[0].scheduled_tasks.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_device_that_never_finishes_affects_only_itself() {
+        let (fake, settings) = fake_t3().await;
+        for (hangs_on, online) in [("t3_project_list", false), ("list_scheduled_tasks", true)] {
+            fake.lock().unwrap().hangs_on = hangs_on;
+            let peers = Link::default().poll(settings.clone(), true).await.unwrap();
+            assert_eq!((peers[0].online, peers[0].threads.is_some()), (online, online), "{hangs_on}");
+            assert!(peers[0].scheduled_tasks.is_none(), "unknown, not deleted");
+            assert!(peers[1].online && peers[1].threads.is_some() && peers[1].scheduled_tasks.is_some());
+        }
     }
 
     #[tokio::test]
