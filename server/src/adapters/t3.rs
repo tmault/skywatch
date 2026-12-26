@@ -151,6 +151,8 @@ impl Probes {
         if !needed {
             // Never fall back to an old probe if MCP stops answering.
             self.known.clear();
+            // A newly linked device should not inherit a previous device’s backoff.
+            if let Some((_, wait)) = &mut self.last { *wait = PROBE_INTERVAL; }
             self.discard = self.running.is_some();
             return;
         }
@@ -719,6 +721,9 @@ mod tests {
 
         probes.step(false, || panic!("MCP answered, so nothing is probed")).await;
         assert!(probes.known.is_empty(), "MCP is the only source once it answers");
+        tokio::time::sleep(PROBE_INTERVAL).await;
+        probes.step(true, || tokio::spawn(async { HashMap::new() })).await;
+        assert!(probes.running.is_some(), "a new device waits at most one interval");
     }
 
     #[tokio::test(start_paused = true)]
