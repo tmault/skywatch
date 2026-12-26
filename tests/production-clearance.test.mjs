@@ -45,8 +45,8 @@ test('driven production routes coincide with painted curves including reversals 
   const distance=(p,a,b)=>{const dx=b[0]-a[0],dz=b[1]-a[1],t=Math.max(0,Math.min(1,((p[0]-a[0])*dx+(p[1]-a[1])*dz)/(dx*dx+dz*dz||1)));return Math.hypot(p[0]-a[0]-t*dx,p[1]-a[1]-t*dz);};
   for(const trace of traces) for(let i=0;i<trace.frames.length;i+=8) {
     const p=trace.frames[i];
-    const d=Math.min(...paint.map(([a,b])=>distance(p,a,b)));
-    assert.ok(d<.03,`${trace.name} frame ${i} is ${d} from paint`);
+    if(paint.some(([a,b])=>distance(p,a,b)<.03)) continue;
+    assert.fail(`${trace.name} frame ${i} is ${Math.min(...paint.map(([a,b])=>distance(p,a,b)))} from paint`);
   }
 });
 test('contact check catches rotated nose gear across either edge',()=>{
