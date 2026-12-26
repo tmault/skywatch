@@ -23,6 +23,9 @@ pub struct Cache {
     pub landing: HashSet<String>,
 }
 impl Cache {
+    pub fn knows(&self, environment: &str) -> bool {
+        self.peers.contains_key(environment)
+    }
     pub fn merge(&mut self, updates: Vec<Peer>) -> Vec<Peer> {
         for peer in self.peers.values_mut() { peer.online = false; }
         for mut update in updates {
