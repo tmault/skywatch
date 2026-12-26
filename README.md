@@ -50,7 +50,7 @@ A 3D air-traffic-control view of AI agent threads, sub-agents, and provider rate
 │  Browser Client (web/)                                             │
 │  Three.js ES modules (no bundler) · WebGL scene · HUD & Radio UI   │
 └───────────────────────────────▲────────────────────────────────────┘
-                                │ HTTP (static + /health) & WebSocket (/ws, 20 Hz snapshots/deltas)
+                                │ HTTP (static + /health) & WebSocket (/ws, 20 Hz patches)
 ┌───────────────────────────────▼────────────────────────────────────┐
 │  Skywatch Server (server/, Rust / axum / tokio)                    │
 │  • 20 Hz world simulation: flight physics, RVSM separation,        │
@@ -65,7 +65,7 @@ A 3D air-traffic-control view of AI agent threads, sub-agents, and provider rate
                               remote thread send)     thread send
 ```
 
-- **Server (`server/`)**: Single Rust binary using `axum`, `tokio`, `tower-http`, and `serde`. Owns all simulation state, ticks at 20 Hz, and broadcasts full world snapshots/deltas over `/ws` while serving static files from `web/` and a plain-text `ok` on `/health`.
+- **Server (`server/`)**: Single Rust binary using `axum`, `tokio`, `tower-http`, and `serde`. Owns all simulation state, ticks at 20 Hz, and broadcasts over WebSocket: the browser connects to `/ws?patch=1` and gets one full snapshot, then only what changed; plain `/ws` sends the full world every tick. It also serves static files from `web/` and a plain-text `ok` on `/health`.
 - **Client (`web/`)**: Pure ES-module Three.js client with no build step. Handles two-stage position/heading smoothing with rate-limited bank and pitch (`motion.js`), procedural aircraft geometry and provider liveries (`aircraft.js`, `livery.js`), alpine terrain and water (`alpine.js`), runway lighting and landing-light shaders (`runway-lights.js`, `runway-events.js`), local-model banners and aerobatics (`local-flair.js`), tanker countdowns (`tanker.js`), and the radio panel (`radio.js`).
 - **T3 Adapter (`server/src/adapters/t3.rs`, `t3_store.rs`, `t3_mcp.rs`, `remote.rs`)**: Polls T3 off-lock so external I/O never stalls the 20 Hz tick: every 3 s while a browser is connected, once a minute while none is, and at once when one connects (`viewers.rs`, shared with the OpenCode driver). Local threads, pending requests, usage-limit waits, and sub-agents are queried strictly read-only from T3's SQLite projection (`statev2.sqlite`), over one long-lived connection that re-queries only after T3 commits a change, with a CLI fallback (`t3 thread list --json`). Linked peer environments are polled concurrently over one reused MCP session using a dedicated paired OAuth token; failed or partial peer polls retain last-known aircraft with an offline marker instead of deleting them.
 

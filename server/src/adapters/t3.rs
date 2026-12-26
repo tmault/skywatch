@@ -795,7 +795,7 @@ mod tests {
                 })
                 .await;
             assert!(probes.known.is_empty(), "the first answer is out of date");
-            tokio::time::sleep(POLL_INTERVAL).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
         assert_eq!(started.len(), 2);
         assert!(started[1] >= 200, "the second waits for the first to exit: {started:?}");

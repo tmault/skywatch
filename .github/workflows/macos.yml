@@ -1,0 +1,45 @@
+name: macOS
+
+# Separate from CI because macOS runners can queue for many minutes, or never
+# start. Pull requests run it only when they touch something that could behave
+# differently on macOS: dependencies, platform checks or the pairing script.
+# It is optional there: a cancelled run means no runner was free.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/macos.yml
+      - scripts/pair_t3.py
+      - server/Cargo.lock
+      - server/Cargo.toml
+      - server/src/adapters/t3_store.rs
+      - server/src/platform.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request replaces its older run. On main the current run
+# finishes, then the newest waiting commit runs.
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: macOS (optional)
+    runs-on: macos-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - run: cargo test --locked
+      - name: Compile Python helpers
+        run: python -m py_compile ../scripts/pair_t3.py
