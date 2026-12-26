@@ -25,6 +25,7 @@ import { createAlertManager, classifyAircraftUrgency, isPassiveHold } from './al
 import { isReaper, reaperLabelStatus } from './reaper.js';
 import { productionRoute, routeRibbons, dedupePolylines } from './ground-route.js';
 import { batchStatic } from './batch.js';
+import { keepConnected } from './connection.js';
 import { createAirframe } from './airframe.js';
 import { cacheStaticShadows } from './shadow-cache.js';
 import { createWorldFeed } from './world-patch.js';
@@ -1994,10 +1995,11 @@ function applyKeyboardCamera(frameDt) {
 let ws = null;
 const lastStates = new Map();
 
+/** False when there is no open connection to send on. */
 function sendJson(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(obj));
-  }
+  if (ws?.readyState !== WebSocket.OPEN) return false;
+  ws.send(JSON.stringify(obj));
+  return true;
 }
 
 setupRadio({
@@ -2016,13 +2018,6 @@ function connect() {
     statusEl.textContent = 'connected';
     statusEl.classList.remove('error');
   });
-  ws.addEventListener('close', () => {
-    statusEl.textContent = 'disconnected — reconnecting…';
-    statusEl.classList.add('error');
-    setTimeout(connect, 1500);
-  });
-  ws.addEventListener('error', () => ws.close());
-
   ws.addEventListener('message', (ev) => {
     let frame;
     try { frame = JSON.parse(ev.data); } catch { return; }
@@ -2033,6 +2028,12 @@ function connect() {
     const snapshot = nextWorld(frame);
     if (snapshot) applySnapshot(snapshot);
   });
+  return ws;
+}
+
+function showDisconnected() {
+  statusEl.textContent = 'disconnected — reconnecting…';
+  statusEl.classList.add('error');
 }
 
 function applySnapshot(snapshot) {
@@ -2705,5 +2706,5 @@ window.addEventListener('resize', () => {
   renderer.setSize(window.innerWidth, window.innerHeight);
 });
 
-connect();
+keepConnected(connect, showDisconnected);
 animate();
