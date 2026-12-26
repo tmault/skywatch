@@ -316,7 +316,8 @@ const ACTIVE_THREADS_SQL: &str = "SELECT t.thread_id, t.title, t.updated_at,
 /// take off, and fly away forever.
 fn poll_threads(remote::Cache { seen, landing, .. }: &mut remote::Cache) -> Option<(Vec<SessionEntry>, HashSet<String>)> {
     if let Some(entries) = t3_store::query::<SessionEntry>(ACTIVE_THREADS_SQL, None) {
-        let done = newly_done(seen, landing, &entries, |ids| t3_store::query(DONE_THREADS_SQL, Some(ids)))?;
+        // Active threads are still current if the separate departure lookup fails.
+        let done = newly_done(seen, landing, &entries, |ids| t3_store::query(DONE_THREADS_SQL, Some(ids)));
         return Some((entries, done));
     }
 
@@ -362,7 +363,7 @@ fn newly_done(
     landing: &HashSet<String>,
     active: &[SessionEntry],
     query: impl FnOnce(&str) -> Option<Vec<ThreadIdRow>>,
-) -> Option<HashSet<String>> {
+) -> HashSet<String> {
     let active: HashSet<&str> = active.iter().map(|e| e.thread_id.as_str()).collect();
     // Sorted so the same threads are recognised as the same query next poll.
     let mut gone: Vec<&str> = seen.iter().map(String::as_str).filter(|id| !active.contains(id)).collect();
@@ -371,12 +372,15 @@ fn newly_done(
         Vec::new()
     } else {
         // On failure keep the previous snapshot intact so the next poll retries.
-        query(&serde_json::to_string(&gone).expect("strings serialize"))?
+        let Some(rows) = query(&serde_json::to_string(&gone).expect("strings serialize")) else {
+            return HashSet::new();
+        };
+        rows
     };
     let done: HashSet<String> = done.into_iter().map(|r| r.thread_id).collect();
     seen.retain(|id| landing.contains(id) && !done.contains(id));
     seen.extend(active.into_iter().map(str::to_owned));
-    Some(done)
+    done
 }
 
 /// All external data collected outside the world mutex so I/O never stalls the
@@ -882,7 +886,7 @@ mod tests {
             newly_done(&mut seen, &HashSet::new(), &entries(active), |ids| {
                 asked.borrow_mut().push(ids.to_owned());
                 Some(if ids.contains('b') { vec![ThreadIdRow { thread_id: "b".into() }] } else { vec![] })
-            }).unwrap()
+            })
         };
         assert!(poll(&["b", "a"]).is_empty());
         assert!(poll(&["a", "b"]).is_empty());
@@ -895,16 +899,16 @@ mod tests {
     }
 
     #[test]
-    fn failed_departure_lookup_is_retried_before_advancing_the_snapshot() {
+    fn failed_departure_lookup_returns_no_departures_and_retries() {
         let mut seen = HashSet::from(["old".to_owned()]);
         let active = [make_entry("new", "new", "idle")];
         let landing = HashSet::new();
-        assert!(newly_done(&mut seen, &landing, &active, |_| None).is_none());
+        assert!(newly_done(&mut seen, &landing, &active, |_| None).is_empty());
         assert_eq!(seen, HashSet::from(["old".to_owned()]));
         let done = newly_done(&mut seen, &landing, &active, |ids| {
             assert_eq!(ids, r#"["old"]"#);
             Some(vec![ThreadIdRow { thread_id: "old".into() }])
-        }).unwrap();
+        });
         assert_eq!(done, HashSet::from(["old".to_owned()]));
         assert_eq!(seen, HashSet::from(["new".to_owned()]));
     }
@@ -920,7 +924,7 @@ mod tests {
                 assert!(asked.len() <= 61, "{} threads looked up", asked.len());
                 assert!(asked.contains(&"batch 0, thread 3".to_string()), "its aircraft can still depart");
                 Some(vec![])
-            }).unwrap();
+            });
             assert!(done.is_empty());
         }
         assert_eq!(seen.len(), 61);
