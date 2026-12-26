@@ -26,6 +26,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
+/// How long a poll waits for linked devices before showing what it has.
+const PEER_PATIENCE: Duration = Duration::from_secs(1);
 /// Least time between reachability probes through the T3 CLI. While the answer stays
 /// the same the wait doubles, up to [`PROBE_BACKOFF`].
 const PROBE_INTERVAL: Duration = Duration::from_secs(60);
@@ -420,6 +422,37 @@ fn extract_peer_threads(
     (entries, done_or_archived, subagents)
 }
 
+// Allow both 30-second listing phases plus session setup and reconnection.
+const PEER_DEADLINE: Duration = Duration::from_secs(120);
+type PeerTask = tokio::task::JoinHandle<Option<Vec<remote::Peer>>>;
+
+/// A poll of the linked devices that may outlast several local polls, so a device
+/// that hangs cannot hold back the others.
+#[derive(Default)]
+struct PeerPoll {
+    running: Option<PeerTask>,
+    started: bool,
+}
+impl PeerPoll {
+    async fn bounded(request: impl std::future::Future<Output = Option<Vec<remote::Peer>>>) -> Option<Vec<remote::Peer>> {
+        tokio::time::timeout(PEER_DEADLINE, request).await.unwrap_or_default()
+    }
+
+    /// Continue the running poll or start one, then return the peers to show: fresh
+    /// ones, or the last known ones if it needs longer. Give the first poll up to ten seconds
+    /// to place existing remote threads before switching to short waits.
+    async fn next(&mut self, cache: &mut remote::Cache, start: impl FnOnce() -> PeerTask) -> Vec<remote::Peer> {
+        let poll = self.running.get_or_insert_with(start);
+        let patience = if self.started { PEER_PATIENCE } else { Duration::from_secs(10) };
+        self.started = true;
+        let Ok(result) = tokio::time::timeout(patience, poll).await else {
+            return cache.known();
+        };
+        self.running = None;
+        cache.merge(result.ok().flatten().unwrap_or_default())
+    }
+}
+
 /// Partition top-level threads into airborne, taxiway-ready, and gate-parked
 /// pools respecting each airport's physical ground capacity.
 /// Fetch airports, threads, pending-request counts, and sub-agents off-lock.
@@ -427,6 +460,7 @@ fn fetch_poll_data(
     home_name: &str,
     reachability: &HashMap<String, bool>,
     cache: &mut remote::Cache,
+    peer_poll: &mut PeerPoll,
     last_local_jobs: &mut Vec<scheduled::JobEntry>,
     with_tasks: bool,
 ) -> Option<(PollData, Vec<scheduled::JobEntry>)> {
@@ -462,16 +496,18 @@ fn fetch_poll_data(
     let linger = subagent_linger_secs();
     let mut all_subagents = poll_subagents(&local_ids, now);
 
-    let updates = tokio::runtime::Handle::current()
-        .block_on(t3_mcp::poll(with_tasks))
-        .unwrap_or_default();
+    let runtime = tokio::runtime::Handle::current();
+    let peers = runtime.block_on(peer_poll.next(cache, || {
+        let runtime = runtime.clone();
+        tokio::task::spawn_blocking(move || runtime.block_on(PeerPoll::bounded(t3_mcp::poll(with_tasks))))
+    }));
     // Scheduled jobs: a failed local read keeps the last known jobs.
     if let Some(local_jobs) = scheduled::poll_local_tasks() {
         *last_local_jobs = local_jobs;
     }
     let mut jobs = last_local_jobs.clone();
     jobs.extend(scheduled::poll_os_jobs());
-    for peer in cache.merge(updates) {
+    for peer in peers {
         if let Some(ap) = airports.iter_mut().find(|a| a.id == peer.environment_id) {
             ap.online = peer.online;
         }
@@ -546,32 +582,38 @@ pub async fn run(world: SharedWorld, mut rx: mpsc::Receiver<ClientFrame>, viewer
         tokio::spawn(async move {
             let mut probes = Probes::default();
             let mut cache = remote::Cache::default();
+            let mut peer_poll = PeerPoll::default();
             let mut jobs = Vec::new();
             let mut tasks = TaskRefresh::default();
             let mut quiet = false;
             loop {
                 let started = tokio::time::Instant::now();
-                let with_tasks = tasks.due(started, quiet);
+                let with_tasks = peer_poll.running.is_none() && tasks.due(started, quiet);
                 let hn = home_clone.clone();
                 let snap_reach = probes.known.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    let data = fetch_poll_data(&hn, &snap_reach, &mut cache, &mut jobs, with_tasks);
-                    (data, cache, jobs)
+                    // Return the in-flight peer handle even if local polling panics.
+                    let data = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fetch_poll_data(&hn, &snap_reach, &mut cache, &mut peer_poll, &mut jobs, with_tasks)
+                    }));
+                    (data, cache, peer_poll, jobs)
                 })
                 .await;
                 let res = match res {
-                    Ok((data, next_cache, next_jobs)) => {
+                    Ok((data, next_cache, next_peer_poll, next_jobs)) => {
                         cache = next_cache;
+                        peer_poll = next_peer_poll;
                         jobs = next_jobs;
-                        Ok(data)
+                        data.ok().flatten()
                     }
-                    Err(e) => {
+                    Err(_) => {
                         cache = remote::Cache::default();
+                        peer_poll = PeerPoll::default();
                         jobs = Vec::new();
-                        Err(e)
+                        None
                     }
                 };
-                if let Ok(Some(data)) = res {
+                if let Some(data) = res {
                     let needed = needs_probe(&data.0.airports, &cache);
                     probes.step(needed, || tokio::task::spawn_blocking(probe_environment_reachability)).await;
                     if poll_tx.send(data).await.is_err() {
@@ -720,6 +762,56 @@ mod tests {
         let every_fifth = [true, false, false, false, false, true, false];
         assert_eq!(polls_with_tasks(&viewers, 0, 7).await, every_fifth);
         assert_eq!(polls_with_tasks(&viewers, 8, 7).await, every_fifth, "slow polls are not made slower");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_peer_poll_is_reused_until_it_finishes() {
+        let answer = |millis, online| async move {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            Some(vec![remote::Peer { environment_id: "a".into(), online, threads: Some(vec![]), ..Default::default() }])
+        };
+        let mut cache = remote::Cache::default();
+        let mut poll = PeerPoll::default();
+        let started = tokio::time::Instant::now();
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(8000, true)))).await[0].online);
+        assert_eq!(started.elapsed().as_secs(), 8);
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(2500, false)))).await[0].online);
+        assert!(poll.running.is_some());
+        assert!(poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert_eq!(started.elapsed().as_secs(), 10);
+        assert!(!poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert!(poll.running.is_none());
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(answer(0, true)))).await[0].online);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_peer_poll_expires_and_allows_retry() {
+        let mut cache = remote::Cache::default();
+        let peer = || remote::Peer { environment_id: "a".into(), online: true, threads: Some(vec![]), ..Default::default() };
+        cache.merge(vec![peer()]);
+        let mut poll = PeerPoll::default();
+        let start = tokio::time::Instant::now();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { rx.await.unwrap(); None }))).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(10));
+        poll.next(&mut cache, || panic!("duplicate poll")).await;
+        assert_eq!(start.elapsed(), Duration::from_secs(10) + PEER_PATIENCE);
+        tokio::time::sleep_until(start + PEER_DEADLINE + PEER_PATIENCE).await;
+        assert!(tx.is_closed(), "the stalled request was dropped");
+        assert!(!poll.next(&mut cache, || panic!("duplicate poll")).await[0].online);
+        assert!(poll.running.is_none());
+        assert!(poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { Some(vec![peer()]) }))).await[0].online);
+    }
+
+    #[tokio::test]
+    async fn a_crashed_device_poll_counts_as_a_failed_one() {
+        let mut cache = remote::Cache::default();
+        let mut poll = PeerPoll::default();
+        let peer = remote::Peer { environment_id: "a".into(), online: true, threads: Some(vec![serde_json::json!({"threadId": "t"})]), ..Default::default() };
+        poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async move { Some(vec![peer]) }))).await;
+        let failed = poll.next(&mut cache, || tokio::spawn(PeerPoll::bounded(async { panic!("poll crashed") }))).await;
+        assert!(!failed[0].online);
+        assert_eq!(failed[0].threads.as_ref().unwrap().len(), 1, "threads are never dropped");
     }
 
     #[test]
