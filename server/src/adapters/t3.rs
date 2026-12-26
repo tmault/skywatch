@@ -287,7 +287,9 @@ const ACTIVE_THREADS_SQL: &str = "SELECT t.thread_id, t.title, t.updated_at,
                     THEN COALESCE(json_extract(i.payload_json, '$.failure.code'), '')
                END AS usage_limit_code,
                json_extract(t.payload_json, '$.delegatedFrom.threadId') AS delegated_from
-               FROM orchestration_v2_projection_threads t
+               FROM (SELECT thread_id, title, updated_at, project_id,
+                            CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS payload_json
+                     FROM orchestration_v2_projection_threads) t
                LEFT JOIN projection_projects p ON p.project_id = t.project_id
                LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
                    SELECT run_id FROM orchestration_v2_projection_runs
@@ -314,7 +316,7 @@ const ACTIVE_THREADS_SQL: &str = "SELECT t.thread_id, t.title, t.updated_at,
 /// take off, and fly away forever.
 fn poll_threads(remote::Cache { seen, landing, .. }: &mut remote::Cache) -> Option<(Vec<SessionEntry>, HashSet<String>)> {
     if let Some(entries) = t3_store::query::<SessionEntry>(ACTIVE_THREADS_SQL, None) {
-        let done = newly_done(seen, landing, &entries, |ids| t3_store::query(DONE_THREADS_SQL, Some(ids)));
+        let done = newly_done(seen, landing, &entries, |ids| t3_store::query(DONE_THREADS_SQL, Some(ids)))?;
         return Some((entries, done));
     }
 
@@ -360,20 +362,21 @@ fn newly_done(
     landing: &HashSet<String>,
     active: &[SessionEntry],
     query: impl FnOnce(&str) -> Option<Vec<ThreadIdRow>>,
-) -> HashSet<String> {
+) -> Option<HashSet<String>> {
     let active: HashSet<&str> = active.iter().map(|e| e.thread_id.as_str()).collect();
     // Sorted so the same threads are recognised as the same query next poll.
     let mut gone: Vec<&str> = seen.iter().map(String::as_str).filter(|id| !active.contains(id)).collect();
     gone.sort_unstable();
     let done = if gone.is_empty() {
-        None
+        Vec::new()
     } else {
-        query(&serde_json::to_string(&gone).expect("strings serialize"))
+        // On failure keep the previous snapshot intact so the next poll retries.
+        query(&serde_json::to_string(&gone).expect("strings serialize"))?
     };
-    let done: HashSet<String> = done.unwrap_or_default().into_iter().map(|r| r.thread_id).collect();
+    let done: HashSet<String> = done.into_iter().map(|r| r.thread_id).collect();
     seen.retain(|id| landing.contains(id) && !done.contains(id));
     seen.extend(active.into_iter().map(str::to_owned));
-    done
+    Some(done)
 }
 
 /// All external data collected outside the world mutex so I/O never stalls the
@@ -829,7 +832,8 @@ mod tests {
 
     #[test]
     fn malformed_thread_payload_does_not_hide_other_departures() {
-        let db = thread_db(&[("broken", "", "{"), ("done", "archived_at", "{}")]);
+        let db = thread_db(&[("broken", "", "{"), ("done", "archived_at", "{}"), ("valid", "", "{}")]);
+        assert_eq!(ids(&db, ACTIVE_THREADS_SQL, None), ["valid", "broken"]);
         assert_eq!(ids(&db, DONE_THREADS_SQL, Some(r#"["broken","done"]"#)), ["done"]);
     }
 
@@ -877,8 +881,8 @@ mod tests {
         let mut poll = |active: &[&str]| {
             newly_done(&mut seen, &HashSet::new(), &entries(active), |ids| {
                 asked.borrow_mut().push(ids.to_owned());
-                ids.contains('b').then(|| vec![ThreadIdRow { thread_id: "b".into() }])
-            })
+                Some(if ids.contains('b') { vec![ThreadIdRow { thread_id: "b".into() }] } else { vec![] })
+            }).unwrap()
         };
         assert!(poll(&["b", "a"]).is_empty());
         assert!(poll(&["a", "b"]).is_empty());
@@ -888,6 +892,21 @@ mod tests {
         assert!(poll(&["b", "c"]).is_empty(), "reopened");
         assert_eq!(poll(&["c"]), HashSet::from(["b".to_string()]), "and done again");
         assert_eq!(*asked.borrow(), [r#"["b"]"#, r#"["a"]"#, r#"["b"]"#]);
+    }
+
+    #[test]
+    fn failed_departure_lookup_is_retried_before_advancing_the_snapshot() {
+        let mut seen = HashSet::from(["old".to_owned()]);
+        let active = [make_entry("new", "new", "idle")];
+        let landing = HashSet::new();
+        assert!(newly_done(&mut seen, &landing, &active, |_| None).is_none());
+        assert_eq!(seen, HashSet::from(["old".to_owned()]));
+        let done = newly_done(&mut seen, &landing, &active, |ids| {
+            assert_eq!(ids, r#"["old"]"#);
+            Some(vec![ThreadIdRow { thread_id: "old".into() }])
+        }).unwrap();
+        assert_eq!(done, HashSet::from(["old".to_owned()]));
+        assert_eq!(seen, HashSet::from(["new".to_owned()]));
     }
 
     #[test]
@@ -901,7 +920,7 @@ mod tests {
                 assert!(asked.len() <= 61, "{} threads looked up", asked.len());
                 assert!(asked.contains(&"batch 0, thread 3".to_string()), "its aircraft can still depart");
                 Some(vec![])
-            });
+            }).unwrap();
             assert!(done.is_empty());
         }
         assert_eq!(seen.len(), 61);
