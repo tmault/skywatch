@@ -70,3 +70,23 @@ test('contact check catches rotated nose gear across either edge',()=>{
   assert.ok(jumboContacts([10,0,0]).every(p=>onPavement(p,strip)));
   for(const h of [-Math.PI/2,Math.PI/2]) assert.ok(jumboContacts([10,0,h]).some(p=>!onPavement(p,strip)));
 });
+
+test('taxi slabs meet the runway without coplanar overlap at the junctions', () => {
+  const faces = [];
+  scene.traverse(mesh => {
+    if (!mesh.isMesh || mesh.material.polygonOffset) return;
+    const p = mesh.geometry.attributes.position;
+    const index = mesh.geometry.index;
+    for (let i = 0; i < (index?.count ?? p.count); i += 3) {
+      const vertices = [0, 1, 2].map(j => index ? index.getX(i + j) : i + j);
+      if (vertices.every(j => Math.abs(p.getY(j) - 3.2) < 1e-5)) {
+        faces.push(vertices.map(j => [p.getX(j), p.getZ(j)]));
+      }
+    }
+  });
+  for (const z of [-74, -65, -9, 47]) {
+    const point = [64.3, z];
+    assert.equal(faces.filter(face => onPavement(point, [face])).length, 1,
+      `expected one runway surface at ${point}`);
+  }
+});

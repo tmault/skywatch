@@ -280,7 +280,9 @@ function makeSmoothPaintMaterial(color, { ribbon = false, offset = -3 } = {}) {
     color,
     ...(map ? { map, transparent: true, depthWrite: false } : {}),
     polygonOffset: true,
-    polygonOffsetFactor: offset,
+    // Slope bias grows without bound at grazing angles, pulling paint
+    // through wheels and lights. Use a fixed depth-buffer bias instead.
+    polygonOffsetFactor: 0,
     polygonOffsetUnits: offset,
   });
 }
@@ -318,7 +320,7 @@ function addRoundedGroundRoutes(island, specs, pavement, paint, lanes) {
   });
   const pavementMat = pavement.clone();
   pavementMat.polygonOffset = true;
-  pavementMat.polygonOffsetFactor = -1;
+  pavementMat.polygonOffsetFactor = 0;
   pavementMat.polygonOffsetUnits = -1;
   // Group deduplication by pavement width (typically all 12u).
   const byWidth = new Map();
@@ -529,9 +531,11 @@ function buildHomeAirport(ap) {
 
   // Three paved taxiway connectors linking Taxiway Alpha <-> Runway 36:
   // North exit (z=-66), Midfield (z=-10), and wide South Departure Holding Bay (z=46).
+  // Terminate the slabs at the runway edge (x=66). Coplanar faces of
+  // different colours otherwise trade pixels as the camera moves.
   for (const cz of [-66, -10]) {
-    const conn = makeDeckSlab(16, 12, TARMAC_TOP_Y, 0.4, taxiMat);
-    conn.position.set(71.5, conn.position.y, cz);
+    const conn = makeDeckSlab(10, 12, TARMAC_TOP_Y, 0.4, taxiMat);
+    conn.position.set(71, conn.position.y, cz);
     island.add(conn);
   }
   // Midfield connector line.
@@ -540,15 +544,15 @@ function buildHomeAirport(ap) {
   // Arrival return loop passes north of Alpha's six holding slots.
   // Matches the server route: (56,-66) -> (70,-66) -> (70,-88)
   // -> (103,-88) -> apron. Departures keep the south threshold entrance.
-  for (const [w, h, x, z] of [[14, 22, 70, -77], [33, 12, 86.5, -88]]) {
+  for (const [w, h, x, z] of [[11, 11, 71.5, -71.5], [14, 11, 70, -82.5], [33, 12, 86.5, -88]]) {
     const loop = makeDeckSlab(w, h, TARMAC_TOP_Y, 0.4, taxiMat);
     loop.position.set(x, loop.position.y, z);
     island.add(loop);
   }
 
-  // Wide South Departure Holding Bay at [74, 46] with hold-short bars & guard lights.
-  const holdBay = makeDeckSlab(24, 22, TARMAC_TOP_Y, 0.4, taxiMat);
-  holdBay.position.set(74, holdBay.position.y, 46);
+  // Wide South Departure Holding Bay at [76, 46] with hold-short bars & guard lights.
+  const holdBay = makeDeckSlab(20, 22, TARMAC_TOP_Y, 0.4, taxiMat);
+  holdBay.position.set(76, holdBay.position.y, 46);
   island.add(holdBay);
   island.add(makeMarking(0.65, 18, 68.2, 46, markY, yellowLineMat));
   island.add(makeMarking(0.65, 18, 69.3, 46, markY, yellowLineMat));
