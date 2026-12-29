@@ -196,17 +196,35 @@ impl Api {
         }
         Err("OpenCode pagination exceeds limit; state retained")
     }
-    /// Fetch only the most recent page of archived sessions so newly archived
-    /// threads trigger departure without walking historical archives every poll.
-    async fn recent_archived_sessions(&self) -> Result<Vec<Session>> {
-        let page: Page<Session> = self
-            .request(
-                &["api", "session"],
-                &[("limit", "100"), ("archived", "true")],
-                None,
-            )
-            .await?;
-        Ok(page.data)
+    /// Fetch the latest archived page, and only continue paginating when a
+    /// tracked session disappeared from the live list and is not yet accounted for.
+    async fn archived_sessions_covering(&self, missing: &HashSet<&str>) -> Result<Vec<Session>> {
+        let mut result = Vec::new();
+        let mut remaining: HashSet<&str> = missing.iter().copied().collect();
+        let mut cursor = None::<String>;
+        let mut seen = HashSet::new();
+        for _ in 0..100 {
+            let query = cursor
+                .as_deref()
+                .map(|c| vec![("cursor", c), ("limit", "100"), ("archived", "true")])
+                .unwrap_or_else(|| vec![("limit", "100"), ("archived", "true")]);
+            let page: Page<Session> = self.request(&["api", "session"], &query, None).await?;
+            for s in &page.data {
+                remaining.remove(s.id.as_str());
+            }
+            result.extend(page.data);
+            if remaining.is_empty() {
+                return Ok(result);
+            }
+            let Some(next) = page.cursor.next else {
+                return Ok(result);
+            };
+            if !seen.insert(next.clone()) {
+                return Err("OpenCode pagination repeated a cursor");
+            }
+            cursor = Some(next);
+        }
+        Err("OpenCode pagination exceeds limit; state retained")
     }
     async fn permissions(&self, id: &str) -> Result<Vec<Permission>> {
         let data: Data<Vec<Permission>> = self.get(&["api", "session", id, "permission"]).await?;
@@ -379,7 +397,15 @@ impl Api {
         };
         Ok(Activity { pending, forms, latest })
     }
+    #[cfg(test)]
     async fn poll(&self, old_airports: &[Airport]) -> Result<Snapshot> {
+        self.poll_with_tracked(old_airports, &HashSet::new()).await
+    }
+    async fn poll_with_tracked(
+        &self,
+        old_airports: &[Airport],
+        tracked: &HashSet<String>,
+    ) -> Result<Snapshot> {
         let (mut sessions, projects, machines) = future::try_join3(
             self.sessions(false),
             self.get::<Vec<Project>>(&["api", "project"]),
@@ -387,9 +413,19 @@ impl Api {
             async { Ok(self.get::<Data<Vec<Machine>>>(&["api", "experimental", "machine"]).await) },
         )
         .await?;
+        let live_ids: HashSet<&str> = sessions
+            .iter()
+            .filter(|s| s.time.archived.is_none())
+            .map(|s| s.id.as_str())
+            .collect();
+        let missing: HashSet<&str> = tracked
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !live_ids.contains(*id))
+            .collect();
         // Listed after the live sessions so one archived in between is not missed.
         let (archived_sessions, active) = future::try_join(
-            self.recent_archived_sessions(),
+            self.archived_sessions_covering(&missing),
             self.get::<Data<HashMap<String, Value>>>(&["api", "session", "active"]),
         )
         .await?;
@@ -553,9 +589,21 @@ struct PollOutcome {
 }
 
 async fn fetch_poll(api: &Api, world: &SharedWorld) -> PollOutcome {
-    let airports = world.lock().await.airports.clone();
+    let (airports, tracked): (Vec<Airport>, HashSet<String>) = {
+        let w = world.lock().await;
+        let tracked = w
+            .aircraft
+            .iter()
+            .filter(|a| a.scheduled_job.is_none() && !a.is_departing())
+            .filter_map(|a| a.thread_id.clone())
+            .collect();
+        (w.airports.clone(), tracked)
+    };
     let (snapshot, automations) = future::join(
-        tokio::time::timeout(Duration::from_secs(25), api.poll(&airports)),
+        tokio::time::timeout(
+            Duration::from_secs(25),
+            api.poll_with_tracked(&airports, &tracked),
+        ),
         tokio::time::timeout(
             Duration::from_secs(8),
             api.get::<Data<Vec<Automation>>>(&["api", "experimental", "automation"]),
@@ -727,21 +775,28 @@ pub async fn run(
         }
     };
     let mut state = DriverState::default();
-    // Run OpenCode polling in a background task so slow polls never block
-    // interactive client messages or permission replies.
+    // Complete the initial poll before processing client frames so commands
+    // never observe an uninitialized world on startup.
+    let initial_started = Instant::now();
+    let initial = fetch_poll(&api, &world).await;
+    let initial_ended = Instant::now();
+    state.apply_poll_outcome(&api, &world, initial).await;
+    // Run subsequent OpenCode polls in a background task so slow polls never
+    // block interactive client messages or permission replies.
     let (poll_tx, mut poll_rx) = mpsc::channel::<PollOutcome>(2);
     {
         let api = Arc::clone(&api);
         let world = Arc::clone(&world);
         tokio::spawn(async move {
+            let (mut started, mut ended) = (initial_started, initial_ended);
             loop {
-                let started = Instant::now();
+                viewers.next_poll(started, ended).await;
+                started = Instant::now();
                 let outcome = fetch_poll(&api, &world).await;
-                let ended = Instant::now();
+                ended = Instant::now();
                 if poll_tx.send(outcome).await.is_err() {
                     break;
                 }
-                viewers.next_poll(started, ended).await;
             }
         });
     }
@@ -1200,6 +1255,58 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], true);
 
         adapter.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn archived_pagination_continues_only_until_missing_tracked_sessions_are_resolved() {
+        use axum::{extract::OriginalUri, routing::get, Json};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let archived_pages = Arc::new(AtomicUsize::new(0));
+        let pages_ref = Arc::clone(&archived_pages);
+        let now_ms = super::super::t3::unix_now() * 1000;
+
+        let router = axum::Router::new().fallback(get(move |OriginalUri(uri): OriginalUri| {
+            let pages_ref = Arc::clone(&pages_ref);
+            async move {
+                let path = uri.path();
+                let query = uri.query().unwrap_or("");
+                if path == "/api/session" && query.contains("archived=true") {
+                    pages_ref.fetch_add(1, Ordering::SeqCst);
+                    if query.contains("cursor=page2") {
+                        return Json(json!({
+                            "data": [{"id": "ses_tracked_deep", "projectID": "prj_1", "time": {"updated": now_ms, "archived": now_ms}}],
+                            "cursor": {"next": "page3"}
+                        }));
+                    }
+                    if query.contains("cursor=page3") {
+                        panic!("must stop paginating once missing tracked session is found");
+                    }
+                    return Json(json!({
+                        "data": [{"id": "ses_recent_other", "projectID": "prj_1", "time": {"updated": now_ms, "archived": now_ms}}],
+                        "cursor": {"next": "page2"}
+                    }));
+                }
+                if path == "/api/session" {
+                    return Json(json!({
+                        "data": [{"id": "ses_still_live", "projectID": "prj_1", "title": "Live", "time": {"updated": now_ms}}],
+                        "cursor": {"next": null}
+                    }));
+                }
+                Json(match path {
+                    "/api/session/active" => json!({"data": {}}),
+                    "/api/project" => json!([{"id": "prj_1", "name": "Skywatch", "canonical": "/workspace"}]),
+                    _ => json!({"data": []}),
+                })
+            }
+        }));
+
+        let (url, server_task) = server(router).await;
+        let api = Api::new(config(&url)).unwrap();
+        let tracked = HashSet::from(["ses_still_live".to_string(), "ses_tracked_deep".to_string()]);
+        let snap = api.poll_with_tracked(&[], &tracked).await.unwrap();
+        assert!(snap.archived.contains("ses_tracked_deep"));
+        assert_eq!(archived_pages.load(Ordering::SeqCst), 2);
         server_task.abort();
     }
 }
