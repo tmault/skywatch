@@ -383,7 +383,6 @@ html, body {
   border-top: 4px solid var(--swiss-red);
   border-radius: 2px;
   padding: 12px;
-  backdrop-filter: blur(6px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
 }
 #radio-panel[hidden] { display: none; }

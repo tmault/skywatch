@@ -359,6 +359,14 @@ impl GateCallsigns {
             .collect();
         self.slots.retain(|id, _| ids.contains(id));
 
+        let mut used_by_env: HashMap<Option<String>, HashSet<usize>> = HashMap::new();
+        for o in sat_taxi.iter().copied().chain(stale.iter()) {
+            if let Some(&slot) = self.slots.get(&o.thread_id) {
+                let env = remote::owner(&o.thread_id).map(|x| x.0);
+                used_by_env.entry(env).or_default().insert(slot);
+            }
+        }
+
         for e in sat_taxi.iter().copied().chain(stale.iter()) {
             if self.slots.contains_key(&e.thread_id) {
                 continue;
@@ -370,16 +378,11 @@ impl GateCallsigns {
                 .map(|ap| ap.gates.len())
                 .unwrap_or(HOME_GATES.len())
                 .max(1);
-            let used: HashSet<usize> = sat_taxi
-                .iter()
-                .copied()
-                .chain(stale.iter())
-                .filter(|o| remote::owner(&o.thread_id).map(|x| x.0) == env)
-                .filter_map(|o| self.slots.get(&o.thread_id).copied())
-                .collect();
+            let used = used_by_env.entry(env).or_default();
             let slot = (0..capacity)
                 .find(|s| !used.contains(s))
                 .unwrap_or(self.slots.len() % capacity);
+            used.insert(slot);
             self.slots.insert(e.thread_id.clone(), slot);
         }
     }
@@ -659,6 +662,8 @@ pub(super) fn partition_pools(
     let mut flying = Vec::new();
     let mut working_count = HashMap::<String, usize>::new();
     let mut refuel_count = HashMap::<String, usize>::new();
+    let mut taxiway_count = HashMap::<String, usize>::new();
+    let mut stale_count = HashMap::<String, usize>::new();
     let mut taxiway = Vec::new();
     let mut stale = Vec::new();
     for e in entries {
@@ -684,23 +689,17 @@ pub(super) fn partition_pools(
                 *working_count.entry(env).or_default() += 1;
             }
         } else {
-            let count_in = |v: &Vec<SessionEntry>| {
-                v.iter()
-                    .filter(|x| {
-                        remote::owner(&x.thread_id)
-                            .map(|o| o.0)
-                            .unwrap_or_else(|| "local".into())
-                            == env
-                    })
-                    .count()
-            };
+            let env_taxi = taxiway_count.get(&env).copied().unwrap_or(0);
+            let env_stale = stale_count.get(&env).copied().unwrap_or(0);
             if env == "local" {
                 // Home island has 6 Taxiway Alpha slots + 10 terminal gates.
                 // Overflow recent threads park at gates instead of vanishing.
-                if !is_stale(&e.updated_at, now) && count_in(&taxiway) < MAX_TAXIWAY_QUEUE {
+                if !is_stale(&e.updated_at, now) && env_taxi < MAX_TAXIWAY_QUEUE {
                     taxiway.push(e);
-                } else if count_in(&stale) < MAX_GATE_PARKED {
+                    *taxiway_count.entry(env).or_default() += 1;
+                } else if env_stale < MAX_GATE_PARKED {
                     stale.push(e);
+                    *stale_count.entry(env).or_default() += 1;
                 }
             } else {
                 // Satellite islands share their terminal gates (4 stands) across
@@ -711,11 +710,13 @@ pub(super) fn partition_pools(
                     .find(|a| a.id == env)
                     .map(|a| a.gates.len())
                     .unwrap_or(4);
-                if count_in(&taxiway) + count_in(&stale) < sat_cap {
+                if env_taxi + env_stale < sat_cap {
                     if !is_stale(&e.updated_at, now) {
                         taxiway.push(e);
+                        *taxiway_count.entry(env).or_default() += 1;
                     } else {
                         stale.push(e);
+                        *stale_count.entry(env).or_default() += 1;
                     }
                 }
             }

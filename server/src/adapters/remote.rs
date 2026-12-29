@@ -3,6 +3,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
+fn is_settled(thread: &Value) -> bool {
+    thread.get("settled").and_then(Value::as_bool) == Some(true)
+        || thread.get("settledAt").is_some_and(|v| !v.is_null())
+        || thread.get("settled_at").is_some_and(|v| !v.is_null())
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Peer {
     pub environment_id: String,
@@ -29,17 +35,44 @@ impl Cache {
     pub fn merge(&mut self, updates: Vec<Peer>) -> Vec<Peer> {
         for peer in self.peers.values_mut() { peer.online = false; }
         for mut update in updates {
-            if update.threads.is_none() {
+            let previous_peer = self.peers.get(&update.environment_id);
+            let fresh_threads = update.threads.is_some();
+            if !fresh_threads {
                 update.online = false;
-                update.threads = self.peers.get(&update.environment_id).and_then(|p| p.threads.clone());
+                update.threads = previous_peer.and_then(|p| p.threads.clone());
             }
             // A failed task listing keeps the last known jobs; a successful one is authoritative.
             if update.scheduled_tasks.is_none() {
-                update.scheduled_tasks = self.peers.get(&update.environment_id).and_then(|p| p.scheduled_tasks.clone());
+                update.scheduled_tasks = previous_peer.and_then(|p| p.scheduled_tasks.clone());
             }
-            if let (Some(previous), Some(current)) = (self.peers.get(&update.environment_id).and_then(|p| p.threads.as_ref()), update.threads.as_mut()) {
-                for old in previous {
-                    if !current.iter().any(|new| new.get("threadId") == old.get("threadId")) { current.push(old.clone()); }
+            if fresh_threads {
+                if let (Some(previous), Some(current)) = (
+                    previous_peer.and_then(|p| p.threads.as_ref()),
+                    update.threads.as_mut(),
+                ) {
+                    let mut seen: HashSet<String> = current
+                        .iter()
+                        .filter_map(|t| t.get("threadId").and_then(Value::as_str).map(str::to_owned))
+                        .collect();
+                    for old in previous {
+                        // Settled threads already triggered departure on the poll that settled them;
+                        // drop them once they age out of the latest settled page so memory stays bounded.
+                        if is_settled(old) {
+                            continue;
+                        }
+                        match old.get("threadId").and_then(Value::as_str) {
+                            Some(id) => {
+                                if seen.insert(id.to_owned()) {
+                                    current.push(old.clone());
+                                }
+                            }
+                            None => {
+                                if !current.iter().any(|new| new.get("threadId") == old.get("threadId")) {
+                                    current.push(old.clone());
+                                }
+                            }
+                        }
+                    }
                 }
             }
             self.peers.insert(update.environment_id.clone(), update);
@@ -55,6 +88,9 @@ pub fn key(environment: &str, thread: &str) -> String {
     serde_json::to_string(&(environment, thread)).expect("strings serialize")
 }
 pub fn owner(key: &str) -> Option<(String, String)> {
+    if !key.starts_with('[') || !key.ends_with(']') {
+        return None;
+    }
     serde_json::from_str(key).ok()
 }
 #[cfg(test)]
@@ -84,5 +120,36 @@ mod tests {
         assert_eq!(recovered[0].threads.as_ref().unwrap().len(), 1, "absence is not authoritative deletion");
         assert_ne!(key("mac", "one"), key("pc", "one"));
         assert_eq!(owner(&key("mac", "one")), Some(("mac".into(), "one".into())));
+        assert_eq!(owner("plain-local-thread-id"), None);
+    }
+
+    #[test]
+    fn settled_threads_are_not_retained_indefinitely_after_leaving_poll_window() {
+        let mut cache = Cache::default();
+        let peer = |threads| Peer {
+            environment_id: "mac".into(),
+            label: "Mac".into(),
+            online: true,
+            threads: Some(threads),
+            scheduled_tasks: None,
+        };
+        let first = cache.merge(vec![peer(vec![
+            serde_json::json!({"threadId": "open"}),
+            serde_json::json!({"threadId": "done-bool", "settled": true}),
+            serde_json::json!({"threadId": "done-ts", "settledAt": "2026-12-29T10:00:00Z"}),
+        ])]);
+        assert_eq!(first[0].threads.as_ref().unwrap().len(), 3);
+
+        // Next fresh poll omits them (e.g. aged off the 50-item settled page):
+        // unsettled thread is preserved, already-settled threads are pruned.
+        let next = cache.merge(vec![peer(vec![])]);
+        let ids: Vec<&str> = next[0]
+            .threads
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["threadId"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["open"]);
     }
 }
