@@ -7,6 +7,7 @@
 // handful of draw calls.
 
 import * as THREE from './vendor/three.module.js';
+import { makeShoreMaterial } from './lake.js';
 
 /* ------------------------------------------------------------ palette */
 
@@ -15,19 +16,25 @@ export const SWISS_RED = 0xda291c;
 const C = {
   pebble: new THREE.Color(0xb9b2a2),
   pebbleDark: new THREE.Color(0x8f897d),
-  meadow: new THREE.Color(0x5e9b3c),
-  meadowLush: new THREE.Color(0x4b8a33),
-  meadowDry: new THREE.Color(0x93a94a),
-  flowers: new THREE.Color(0xb6b94e),
-  mown: new THREE.Color(0x6eab4c),
-  forestFloor: new THREE.Color(0x3d6a2c),
-  rock: new THREE.Color(0x857f76),
-  rockDark: new THREE.Color(0x66625c),
+  meadow: new THREE.Color(0x789f4e),
+  meadowLush: new THREE.Color(0x3f753f),
+  meadowDry: new THREE.Color(0xb6af68),
+  mown: new THREE.Color(0x769754),
+  forestFloor: new THREE.Color(0x3d6040),
+  rock: new THREE.Color(0x9a9286),
+  rockDark: new THREE.Color(0x606870),
   snow: new THREE.Color(0xf3f6f9),
+  drift: new THREE.Color(0xaebfd1),
   lakebed: new THREE.Color(0x56664f),
   fir: new THREE.Color(0x2b5634),
   firDark: new THREE.Color(0x1f4329),
   leaf: new THREE.Color(0x4f8f3a),
+  palmLight: new THREE.Color(0x81aa46),
+  terracotta: new THREE.Color(0xad5333),
+  sand: new THREE.Color(0xe7cf9e),
+  sandWet: new THREE.Color(0xb1a079),
+  window: new THREE.Color(0x263a40),
+  trim: new THREE.Color(0xd8b786),
   trunk: new THREE.Color(0x5e432b),
   plaster: new THREE.Color(0xf1ece0),
   wood: new THREE.Color(0x8a5630),
@@ -205,35 +212,41 @@ function makeField(spec) {
 
 // Colour for a terrain face from its centroid height, slope and position.
 function faceColor(field, x, z, h, normalY, out) {
-  const s = field.spec.seed;
+  const { seed: s, theme, snowLine = Infinity } = field.spec;
   const n = fbm(x * 0.045, z * 0.045, s + 51);
   const fine = hash2(Math.floor(x * 0.7), Math.floor(z * 0.7), s + 7);
-  const snowLine = field.spec.snowLine ?? Infinity;
+  const slope = 1 - normalY;
+  const cliff = smoothstep(0.12, 0.48, slope);
+  const stratum = 0.5 + 0.5 * Math.sin(h * 1.3 + x * 0.08 + z * 0.13 + n * 4);
+  const rockShade = n * 0.62 + stratum * 0.26;
+  const pad = field.padWeight(x, z);
 
   if (h < -0.15) {
     out.copy(C.lakebed);
-  } else if (h < SHORE_TOP - 0.25) {
-    out.copy(C.pebble).lerp(C.pebbleDark, fine * 0.6);
-  } else if (h > snowLine + (n - 0.5) * 6 && normalY > 0.55) {
-    out.copy(C.snow);
-  } else if (normalY < 0.72) {
-    out.copy(C.rock).lerp(C.rockDark, fine);
+  } else if (theme === 'winter') {
+    out.copy(C.snow).lerp(C.drift, smoothstep(0.36, 0.65, n) * 0.34 + cliff * 0.2);
+    out.lerp(C.rockDark, cliff * (0.38 + stratum * 0.2));
+  } else if (theme === 'tropical') {
+    const beach = (1 - smoothstep(1.0, 3.1 + n * 1.8, h)) * (1 - cliff);
+    out.copy(C.leaf).lerp(C.forestFloor, smoothstep(0.38, 0.68, n) * 0.84);
+    out.lerp(C.sand, Math.max(beach, pad * 0.92));
+    out.lerp(C.sandWet, (1 - smoothstep(0.15, 1.2, h)) * 0.68);
+    out.lerp(C.rock, cliff * 0.83).lerp(C.rockDark, cliff * rockShade * 0.52);
   } else {
-    // Meadow: lush and dry patches, wildflower speckle, forest floor clumps.
-    out.copy(C.meadow).lerp(C.meadowLush, smoothstep(0.35, 0.65, n));
+    const beach = (1 - smoothstep(0.95, SHORE_TOP + n * 0.7, h)) * (1 - cliff);
     const dry = fbm(x * 0.02, z * 0.02, s + 77);
-    out.lerp(C.meadowDry, smoothstep(0.55, 0.8, dry) * 0.6);
-    if (fine > 0.93) out.lerp(C.flowers, 0.55);
-    out.lerp(C.mown, field.padWeight(x, z) * 0.85);
-    if (h > snowLine - 8) out.lerp(C.rock, smoothstep(snowLine - 8, snowLine, h) * 0.5);
+    const forest = fbm(x * 0.03, z * 0.03, s + 101);
+    out.copy(C.meadow).lerp(C.meadowLush, smoothstep(0.35, 0.65, n));
+    out.lerp(C.meadowDry, smoothstep(0.46, 0.76, dry) * 0.69);
+    out.lerp(C.forestFloor, smoothstep(0.48, 0.73, forest) * 0.67);
+    out.lerp(C.mown, pad * 0.9);
+    out.lerp(C.pebble, beach * 0.93).lerp(C.pebbleDark, beach * (0.24 + fine * 0.25));
+    const rock = Math.max(cliff, Number.isFinite(snowLine) ? smoothstep(snowLine - 9, snowLine + 1, h) * 0.72 : 0);
+    out.lerp(C.rock, rock).lerp(C.rockDark, rock * rockShade * 0.74);
+    const snowStart = snowLine + (n - 0.5) * 9 + cliff * 12;
+    if (h > snowStart - 2) out.lerp(C.snow, smoothstep(snowStart - 2, snowStart + 4, h) * (1 - cliff * 0.58));
   }
-  if (field.spec.theme === 'winter') out.copy(C.snow).lerp(C.rock, normalY < 0.6 ? 0.35 : 0.02);
-  if (field.spec.theme === 'tropical') {
-    out.setHex(h < 3 || field.padWeight(x, z) > 0.5 ? 0xe8d2a0 : 0x61974a);
-    if (normalY < 0.6) out.setHex(0x8c9780);
-  }
-  // Subtle per-face shimmer so flat areas still read as facets.
-  const jitter = 0.94 + fine * 0.1;
+  const jitter = 0.95 + fine * 0.1;
   out.r *= jitter;
   out.g *= jitter;
   out.b *= jitter;
@@ -241,7 +254,7 @@ function faceColor(field, x, z, h, normalY, out) {
 }
 
 // Triangulate the field on a jittered grid; flat-shaded, vertex-coloured.
-function buildTerrainMesh(field, extent, cell) {
+function buildTerrainMesh(field, extent, cell, lakeTime) {
   const [cx, cz] = field.spec.center;
   const seg = Math.ceil((extent * 2) / cell);
   const s = field.spec.seed;
@@ -322,12 +335,14 @@ function buildTerrainMesh(field, extent, cell) {
   // Shallows + foam: translucent overlay floating just above the lake.
   const sp = [];
   const sc = [];
-  const shallowCol = new THREE.Color(0x4fc2c0);
+  const sd = [];
+  const shallowCol = new THREE.Color(field.spec.theme === 'tropical' ? 0x73dfc0 : 0x41b5b2);
   const foamCol = new THREE.Color(0xeef8f6);
   const tmp = new THREE.Color();
   for (const k of shallow) {
     const depth = vy[k];
     sp.push(vx[k], 0.12, vz[k]);
+    sd.push(depth);
     const foam = smoothstep(-0.55, -0.05, depth) * (1 - smoothstep(0.2, 0.4, depth));
     tmp.copy(shallowCol).lerp(foamCol, foam * 0.85);
     const alpha = Math.max(foam * 0.8, smoothstep(-7, -0.5, depth) * 0.62);
@@ -336,9 +351,8 @@ function buildTerrainMesh(field, extent, cell) {
   const sgeo = new THREE.BufferGeometry();
   sgeo.setAttribute('position', new THREE.Float32BufferAttribute(sp, 3));
   sgeo.setAttribute('color', new THREE.Float32BufferAttribute(sc, 4));
-  const shallows = new THREE.Mesh(sgeo, new THREE.MeshBasicMaterial({
-    vertexColors: true, transparent: true, depthWrite: false,
-  }));
+  sgeo.setAttribute('shoreDepth', new THREE.Float32BufferAttribute(sd, 1));
+  const shallows = new THREE.Mesh(sgeo, makeShoreMaterial(lakeTime));
   shallows.renderOrder = 1;
   shallows.name = 'shallows';
 
@@ -355,20 +369,20 @@ class MergeBuffer {
   }
 
   add(geo, matrix, color, variance = 0, rng = Math.random) {
-    const g = geo.index ? geo.toNonIndexed() : geo;
-    const p = g.attributes.position;
+    const p = geo.attributes.position;
+    const index = geo.index?.array;
+    const count = index?.length ?? p.count;
     const v = new THREE.Vector3();
     const tint = new THREE.Color();
-    for (let i = 0; i < p.count; i++) {
+    for (let i = 0; i < count; i++) {
       if (i % 3 === 0) {
         const f = 1 + (rng() - 0.5) * variance;
         tint.setRGB(color.r * f, color.g * f, color.b * f);
       }
-      v.fromBufferAttribute(p, i).applyMatrix4(matrix);
+      v.fromBufferAttribute(p, index ? index[i] : i).applyMatrix4(matrix);
       this.pos.push(v.x, v.y, v.z);
       this.col.push(tint.r, tint.g, tint.b);
     }
-    if (g !== geo) g.dispose();
   }
 
   build() {
@@ -389,6 +403,26 @@ const PRIM = {
   blob: new THREE.IcosahedronGeometry(1, 0),
   rock: new THREE.DodecahedronGeometry(1, 0),
   box: new THREE.BoxGeometry(1, 1, 1),
+  frond: (() => {
+    // An arched spine and two folded leaf edges, tapering to a point.
+    const sections = [[0, 0, 0], [1.3, 0.8, 0.43], [2.65, 0.95, 0.66], [4, 0.5, 0.42], [4.9, -0.4, 0]];
+    const vertices = [];
+    for (let i = 0; i < sections.length - 1; i++) {
+      const [z, y, w] = sections[i];
+      const [nz, ny, nw] = sections[i + 1];
+      for (const side of [-1, 1]) {
+        const spine = [0, y, z];
+        const edge = [w * side, y - w * 0.52, z];
+        const nextSpine = [0, ny, nz];
+        const nextEdge = [nw * side, ny - nw * 0.52, nz];
+        if (w > 0) vertices.push(...(side > 0 ? [...spine, ...nextSpine, ...edge] : [...spine, ...edge, ...nextSpine]));
+        if (nw > 0) vertices.push(...(side > 0 ? [...edge, ...nextSpine, ...nextEdge] : [...edge, ...nextEdge, ...nextSpine]));
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+    return g;
+  })(),
   roof: (() => {
     // Triangular prism along Z: a gable roof with overhanging eaves.
     const shape = new THREE.Shape();
@@ -425,18 +459,31 @@ function addFir(buf, x, y, z, size, rng, snowy) {
     const r = (2.3 - t * 0.55) * size;
     const h = (3.4 - t * 0.5) * size;
     const ty = y + trunkH + t * 1.9 * size + h / 2 - 0.4 * size;
-    const tierColor = snowy && t === tiers - 1 ? C.snow : green;
-    buf.add(PRIM.cone, place(x, ty, z, r, h, r, 0, rng() * 6.28), tierColor, 0.12, rng);
+    const spin = rng() * Math.PI * 2;
+    // Keep the underside of each tier dark, even under snow.
+    buf.add(PRIM.cone, place(x, ty, z, r, h, r, 0, spin), green, 0.18, rng);
+    if (snowy && t > 0) {
+      const cover = t === tiers - 1 ? 0.84 : 0.69;
+      const capRadius = r * cover * 1.08;
+      buf.add(PRIM.cone, place(x, ty + h * (1 - cover) / 2 + 0.07, z,
+        capRadius, h * cover, capRadius, 0, spin), C.snow, 0.07, rng);
+    }
   }
 }
 
 function addPalm(buf, x, y, z, size, rng) {
-  const h = 9 * size;
-  buf.add(PRIM.trunk, place(x, y + h / 2, z, size * 1.5, h, size * 1.5, 0, 0, 0.08), C.trunk, 0.1, rng);
-  for (let i = 0; i < 7; i++) {
-    const a = i * Math.PI * 2 / 7;
-    buf.add(PRIM.blob, place(x + Math.sin(a) * 2.2 * size, y + h, z + Math.cos(a) * 2.2 * size,
-      0.65 * size, 0.3 * size, 3.7 * size, 0.18, a), C.leaf, 0.15, rng);
+  const h = 8.6 * size;
+  const lean = (rng() - 0.5) * 0.34;
+  const topX = x - Math.sin(lean) * h;
+  const topY = y + Math.cos(lean) * h;
+  const phase = rng() * Math.PI * 2;
+  buf.add(PRIM.trunk, place((x + topX) / 2, (y + topY) / 2 - 0.3, z,
+    size * 1.48, h + 0.6, size * 1.48, 0, 0, lean), C.trunk, 0.18, rng);
+  for (let i = 0; i < 9; i++) {
+    const a = phase + i * Math.PI * 2 / 9;
+    const length = size * (0.8 + rng() * 0.32);
+    buf.add(PRIM.frond, place(topX, topY, z, size, size, length, i % 2 ? -0.18 : 0.07, a),
+      i % 2 ? C.palmLight : C.leaf, 0.2, rng);
   }
 }
 
@@ -453,20 +500,29 @@ function addRock(buf, x, y, z, size, rng) {
 
 // A small Swiss chalet: stone/plaster ground floor, timber upper storey,
 // deep overhanging gable roof and red shutters.
-function addChalet(buf, x, y, z, size, rot, rng, snowy = false) {
+function addChalet(buf, x, y, z, size, rot, rng, theme = 'alpine') {
   const w = 5.5 * size;
   const l = 7 * size;
   const cos = Math.cos(rot);
   const sin = Math.sin(rot);
   const at = (lx, lz) => [x + lx * cos + lz * sin, z - lx * sin + lz * cos];
+  const tropical = theme === 'tropical';
   buf.add(PRIM.box, place(x, y + 1.0 * size - 0.6, z, w, 2.0 * size + 1.2, l, 0, rot), C.plaster, 0.04, rng);
-  buf.add(PRIM.box, place(x, y + 3.1 * size, z, w * 0.98, 2.2 * size, l * 0.98, 0, rot), C.wood, 0.08, rng);
-  buf.add(PRIM.roof, place(x, y + 4.2 * size, z, w * 1.45, 3.0 * size, l * 1.25, 0, rot), snowy ? C.snow : C.roof, 0.06, rng);
-  // Shutters on the long walls.
+  buf.add(PRIM.box, place(x, y + 3.1 * size, z, w * 0.98, 2.2 * size, l * 0.98, 0, rot), tropical ? C.plaster : C.wood, 0.08, rng);
+  buf.add(PRIM.box, place(x, y + 4.16 * size, z, w * 1.44, 0.18 * size, l * 1.24, 0, rot), C.roof, 0.06, rng);
+  buf.add(PRIM.roof, place(x, y + 4.2 * size, z, w * 1.45, 3.0 * size, l * 1.25, 0, rot),
+    theme === 'winter' ? C.snow : tropical ? C.terracotta : C.roof, 0.06, rng);
+  const [chimneyX, chimneyZ] = at(w * 0.19, l * 0.26);
+  buf.add(PRIM.box, place(chimneyX, y + 5.56 * size, chimneyZ, size * 0.75, size * 1.65, size * 0.74, 0, rot), C.rock, 0.09, rng);
+  buf.add(PRIM.box, place(chimneyX, y + 6.4 * size, chimneyZ, size, size * 0.22, size * 0.96, 0, rot), C.roof, 0.06, rng);
+  const [doorX, doorZ] = at(0, l * 0.503);
+  buf.add(PRIM.box, place(doorX, y + size * 0.96, doorZ, size * 1.05, size * 1.92, size * 0.12, 0, rot), C.wood, 0.04, rng);
   for (const side of [-1, 1]) {
     for (const lz of [-l * 0.22, l * 0.22]) {
       const [sx, sz] = at(side * (w / 2 + 0.06), lz);
-      buf.add(PRIM.box, place(sx, y + 3.2 * size, sz, 0.15, 1.0 * size, 1.3 * size, 0, rot), C.shutter, 0.05, rng);
+      buf.add(PRIM.box, place(sx, y + 3.2 * size, sz, 0.15, 1.16 * size, 1.8 * size, 0, rot), tropical ? C.trim : C.shutter, 0.05, rng);
+      const [wx, wz] = at(side * (w / 2 + 0.16), lz);
+      buf.add(PRIM.box, place(wx, y + 3.22 * size, wz, 0.12, 0.84 * size, 0.84 * size, 0, rot), C.window, 0.06, rng);
     }
   }
 }
@@ -525,11 +581,8 @@ export function makeSwissFlag(size = 6, poleHeight = 14) {
   return group;
 }
 
-/** Wave every Swiss flag and drift the lake ripples; call once per frame. */
+/** Wave every Swiss flag; call once per frame. */
 export function updateAlpine(now) {
-  if (lakeNormals) {
-    lakeNormals.offset.set(now * 0.0035, now * 0.0021);
-  }
   for (const f of flags) {
     const pos = f.cloth.geometry.attributes.position;
     for (let i = 0; i < pos.count; i++) {
@@ -552,11 +605,11 @@ export function updateAlpine(now) {
  * Build an alpine island in local coordinates and add it to `group`.
  * Returns { heightAt(x, z) } so callers can seat buildings on the terrain.
  */
-export function buildAlpineIsland(group, spec) {
+export function buildAlpineIsland(group, spec, lakeTime = { value: 0 }) {
   const field = makeField(spec);
   const extent = spec.radius * 1.32 + 24;
   const cell = spec.cell ?? (spec.radius > 100 ? 3.2 : 2.6);
-  const { terrain, shallows } = buildTerrainMesh(field, extent, cell);
+  const { terrain, shallows } = buildTerrainMesh(field, extent, cell, lakeTime);
   group.add(terrain, shallows);
   shallows.visible = spec.theme !== 'winter';
 
@@ -565,10 +618,11 @@ export function buildAlpineIsland(group, spec) {
   const buf = new MergeBuffer();
   const [cx, cz] = spec.center;
   const clear = spec.keepClear ?? [];
+  const clearRects = [...spec.pads, ...(spec.sceneryClear ?? [])];
   const occupied = [];
   const free = (x, z, r) => {
     for (const k of clear) if (Math.hypot(x - k.x, z - k.z) < k.r + r) return false;
-    for (const p of [...spec.pads, ...(spec.sceneryClear ?? [])]) if (sdRect(x, z, p) < 9 + r) return false;
+    for (const p of clearRects) if (sdRect(x, z, p) < 9 + r) return false;
     for (const o of occupied) if (Math.hypot(x - o[0], z - o[1]) < o[2] + r) return false;
     return true;
   };
@@ -596,7 +650,7 @@ export function buildAlpineIsland(group, spec) {
       field.height(x - 3, z - 3), field.height(x + 3, z - 3),
       field.height(x - 3, z + 3), field.height(x + 3, z + 3),
     );
-    addChalet(buf, x, ground, z, size, rng() * Math.PI, rng, spec.theme === 'winter');
+    addChalet(buf, x, ground, z, size, rng() * Math.PI, rng, spec.theme);
     occupied.push([x, z, 7]);
     chalets++;
   }
@@ -611,7 +665,8 @@ export function buildAlpineIsland(group, spec) {
     const mask = fbm(x * 0.03, z * 0.03, spec.seed + 101);
     if (rng() > smoothstep(0.38, 0.62, mask) + 0.06) continue;
     if (!free(x, z, 1.6)) continue;
-    const size = 0.75 + rng() * 0.6 - smoothstep(snowLine - 14, snowLine, h) * 0.3;
+    const treeline = Number.isFinite(snowLine) ? smoothstep(snowLine - 14, snowLine, h) : 0;
+    const size = 0.68 + rng() ** 1.25 * 0.82 - treeline * 0.23;
     if (spec.theme === 'tropical') addPalm(buf, x, h, z, size, rng);
     else if (spec.theme === 'winter' || rng() < 0.82) addFir(buf, x, h, z, size, rng, spec.theme === 'winter' || h > snowLine - 7);
     else addLeafTree(buf, x, h, z, size * 0.9, rng);
@@ -643,175 +698,129 @@ export function buildAlpineIsland(group, spec) {
 /* -------------------------------------------------- mountain backdrop */
 
 /**
- * A ring of snow-capped Alps surrounding the lake, from `inner` (shoreline)
- * out to `outer`. One flat-shaded mesh; fog softens the far ranges.
+ * Build one continuous height field with lakeside foothills in front of a
+ * serrated range. Shared vertices keep large slopes smooth while finer
+ * erosion and snow channels give the rock faces definition.
  */
 export function buildAlpineBackdrop(scene, inner = 600, outer = 1500, theme = 'alpine') {
   const seed = 4.2;
-  const radial = 34;
-  const around = 220;
-  const ringR = (i) => inner + (outer - inner) * Math.pow(i / radial, 1.35);
-  const heightAt = (x, z, r) => {
-    const t = smoothstep(inner, inner + 260, r);
-    const ridge = ridged(x * 0.0042, z * 0.0042, seed, 5);
-    const big = fbm(x * 0.0016, z * 0.0016, seed + 5, 3);
-    let h = (ridge * 330 + big * 220 - 90) * t;
-    // A lone Matterhorn-like horn to the north-west.
-    const dh = Math.hypot(x + 520, z + 760);
-    h += Math.max(0, 1 - dh / 210) ** 1.6 * 420 * t;
-    return Math.max(h, (r - inner) * 0.06 - 6);
-  };
+  const random = mulberry32(seed);
+  const tropical = theme === 'tropical';
+  const winter = theme === 'winter';
+  const radial = 62;
+  const around = 400;
+  const span = outer - inner;
+  const peaks = Array.from({ length: 17 }, (_, i) => {
+    const angle = i / 17 * Math.PI * 2 + (random() - 0.5) * 0.21;
+    return {
+      angle,
+      radius: inner + span * (0.46 + random() * 0.30),
+      height: 235 + random() ** 1.45 * 275,
+      width: 135 + random() * 95,
+      length: 190 + random() * 175,
+      lean: (random() - 0.5) * 1.3,
+    };
+  });
+  // Two high summits frame the usual view north from the airport.
+  peaks.push(
+    { angle: -1.72, radius: inner + span * 0.50, height: 549, width: 218, length: 265, lean: -0.33 },
+    { angle: -1.29, radius: inner + span * 0.56, height: 462, width: 245, length: 324, lean: 0.48 },
+  );
+  for (const peak of peaks) {
+    peak.cos = Math.cos(peak.angle);
+    peak.sin = Math.sin(peak.angle);
+  }
 
-  const vx = [];
-  const vy = [];
-  const vz = [];
+  const positions = [];
+  const indices = [];
   for (let i = 0; i <= radial; i++) {
-    const r = ringR(i);
+    const t = i / radial;
     for (let j = 0; j < around; j++) {
-      const a = (j / around) * Math.PI * 2 + (i % 2) * (Math.PI / around);
-      const rr = r + (hash2(i, j, seed) - 0.5) * 18 * (i > 0 ? 1 : 0);
-      const x = Math.cos(a) * rr;
-      const z = Math.sin(a) * rr;
-      vx.push(x);
-      vz.push(z);
-      vy.push(heightAt(x, z, rr) * (theme === 'tropical' ? 0.32 : 1));
+      const angle = (j + (i % 2) * 0.5) / around * Math.PI * 2;
+      const shore = inner + 48 * Math.sin(5 * angle + 1) + 16 * Math.sin(11 * angle);
+      const r = lerp(shore, outer, t);
+      const x = r * Math.cos(angle);
+      const z = r * Math.sin(angle);
+      const foothill = fbm(x * 0.009, z * 0.009, seed + 26, 4);
+      const ridges = ridged(x * 0.014, z * 0.015, seed + 7, 5);
+      const warpedX = x + 48 * (fbm(x * 0.007, z * 0.007, seed + 13, 3) - 0.5);
+      const warpedZ = z + 48 * (fbm(x * 0.007, z * 0.007, seed + 14, 3) - 0.5);
+      let summit = 0;
+      for (const peak of peaks) {
+        const front = warpedX * peak.cos + warpedZ * peak.sin - peak.radius;
+        const side = warpedZ * peak.cos - warpedX * peak.sin - front * peak.lean;
+        const u = Math.abs(side) / peak.width;
+        const v = Math.abs(front) / (front < 0 ? peak.length : peak.length * 1.26);
+        const ridge = Math.max(0, 1 - (u ** 1.45 + v ** 1.45) ** (1 / 1.45));
+        summit = smax(summit, peak.height * ridge ** 1.12, 16);
+      }
+      const inland = smoothstep(0.01, 0.24, t);
+      const rolling = (22 + foothill * 84) * smoothstep(0.01, 0.22, t);
+      const erosion = (ridges - 0.60) * 81 * smoothstep(35, 170, summit);
+      const height = rolling + inland * (summit + erosion);
+      positions.push(x, height * (tropical ? 0.34 : 1) - 5, z);
     }
   }
 
-  const pos = [];
-  const col = [];
-  const color = new THREE.Color();
-  const a = new THREE.Vector3();
-  const b = new THREE.Vector3();
-  const c = new THREE.Vector3();
-  const nrm = new THREE.Vector3();
-  const edge = new THREE.Vector3();
-  const forest = new THREE.Color(0x2f5a33);
-  const alp = new THREE.Color(0x6f9a4a);
-  const scree = new THREE.Color(0x8b8780);
-  const cliff = new THREE.Color(0x5f5c58);
-  const tri = (k0, k1, k2) => {
-    a.set(vx[k0], vy[k0], vz[k0]);
-    b.set(vx[k1], vy[k1], vz[k1]);
-    c.set(vx[k2], vy[k2], vz[k2]);
-    nrm.subVectors(b, a).cross(edge.subVectors(c, a)).normalize();
-    if (nrm.y < 0) {
-      // Flip the winding so every face points up (front-side rendering).
-      nrm.negate();
-      edge.copy(b);
-      b.copy(c);
-      c.copy(edge);
-    }
-    const my = (a.y + b.y + c.y) / 3;
-    const n = fbm(a.x * 0.01, a.z * 0.01, seed + 9);
-    const snowLine = 170 + (n - 0.5) * 70;
-    if (my > snowLine && nrm.y > 0.42) color.copy(C.snow);
-    else if (nrm.y < 0.6) color.copy(cliff).lerp(scree, n);
-    else if (my > snowLine - 60) color.copy(scree).lerp(alp, 0.3);
-    else if (my > 45) color.copy(alp).lerp(forest, smoothstep(0.4, 0.7, n));
-    else color.copy(forest).lerp(alp, n * 0.5);
-    if (theme === 'winter') color.copy(C.snow).lerp(scree, nrm.y < 0.6 ? 0.3 : 0.03);
-    if (theme === 'tropical') color.copy(forest).lerp(C.leaf, n);
-    const f = 0.94 + hash2(Math.floor(a.x), Math.floor(a.z), 3) * 0.1;
-    color.multiplyScalar(f);
-    for (const v of [a, b, c]) {
-      pos.push(v.x, v.y, v.z);
-      col.push(color.r, color.g, color.b);
-    }
-  };
   for (let i = 0; i < radial; i++) {
     for (let j = 0; j < around; j++) {
-      const j1 = (j + 1) % around;
-      const k00 = i * around + j;
-      const k01 = i * around + j1;
-      const k10 = (i + 1) * around + j;
-      const k11 = (i + 1) * around + j1;
-      tri(k00, k10, k01);
-      tri(k01, k10, k11);
+      const next = (j + 1) % around;
+      const innerLeft = i * around + j;
+      const innerRight = i * around + next;
+      const outerLeft = innerLeft + around;
+      const outerRight = innerRight + around;
+      if (i % 2) indices.push(innerLeft, innerRight, outerRight, innerLeft, outerRight, outerLeft);
+      else indices.push(innerLeft, innerRight, outerLeft, innerRight, outerRight, outerLeft);
     }
   }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
-  geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
-    vertexColors: true, flatShading: true, roughness: 1, metalness: 0,
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+
+  const normals = geometry.getAttribute('normal');
+  const colors = [];
+  const color = new THREE.Color();
+  const forest = new THREE.Color(tropical ? 0x255f58 : 0x2b504c);
+  const meadow = new THREE.Color(tropical ? 0x608658 : 0x66836d);
+  const rock = new THREE.Color(0x565f73);
+  const scree = new THREE.Color(0xb09f95);
+  const glacier = new THREE.Color(0xaac6dc);
+  const snow = new THREE.Color(0xf3f3ef);
+  const distant = new THREE.Color(tropical ? 0x5a98a2 : 0x7192b0);
+  for (let i = 0; i < normals.count; i++) {
+    const x = positions[i * 3];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+    const r = Math.hypot(x, z);
+    const slope = 1 - normals.getY(i);
+    const texture = fbm(x * 0.027, z * 0.027, seed + 42, 4);
+    const channels = ridged(x * 0.024 + y * 0.012, z * 0.025 - y * 0.018, seed + 25, 4);
+    const strata = 0.5 + 0.5 * Math.sin(y * 0.17 + x * 0.023 - z * 0.015 + texture * 7);
+    const exposure = smoothstep(0.15, 0.56, slope + (texture - 0.5) * 0.22);
+    const rockiness = Math.max(exposure * 0.81, smoothstep(116, 230, y));
+    color.copy(forest).lerp(meadow, texture * 0.58 + smoothstep(10, 135, y) * 0.28);
+    color.lerp(rock, rockiness).lerp(scree, rockiness * (0.11 + 0.22 * strata));
+    if (!tropical) {
+      const freezingLevel = (winter ? 18 : 190) + (texture - 0.5) * 89;
+      const snowLine = freezingLevel + exposure * 155 - channels * 62;
+      const frost = smoothstep(snowLine - 18, snowLine + 24, y);
+      const faceSnow = smoothstep(0.33, 0.76, channels) * smoothstep(121, 274, y) * 0.85;
+      const coverage = Math.max(frost * (1 - exposure * 0.75), faceSnow);
+      color.lerp(glacier, coverage * 0.9).lerp(snow, coverage * (1 - exposure * 0.70));
+    }
+    color.multiplyScalar(0.88 + texture * 0.24);
+    // Cool the distant ranges before applying the scene's view-dependent fog.
+    color.lerp(distant, smoothstep(inner + span * 0.15, outer, r) * 0.26);
+    colors.push(color.r, color.g, color.b);
+  }
+  geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+    vertexColors: true, roughness: 1, metalness: 0,
   }));
   mesh.name = 'alps';
   scene.add(mesh);
   return mesh;
-}
-
-/* ------------------------------------------------------------- lake */
-
-let lakeNormals = null;
-
-// Tileable ripple normal map from periodic value noise (no external assets).
-function makeRippleNormalMap(size = 256, period = 16) {
-  const h = new Float32Array(size * size);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      let v = 0;
-      let amp = 1;
-      let p = period;
-      for (let o = 0; o < 4; o++) {
-        const fx = (x / size) * p;
-        const fy = (y / size) * p;
-        const ix = Math.floor(fx);
-        const iy = Math.floor(fy);
-        const tx = fx - ix;
-        const ty = fy - iy;
-        const ux = tx * tx * (3 - 2 * tx);
-        const uy = ty * ty * (3 - 2 * ty);
-        const g = (i, j) => hash2(((i % p) + p) % p, ((j % p) + p) % p, 9 + o);
-        const a = g(ix, iy);
-        const b = g(ix + 1, iy);
-        const c = g(ix, iy + 1);
-        const d = g(ix + 1, iy + 1);
-        v += (a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy) * amp;
-        amp *= 0.5;
-        p *= 2;
-      }
-      h[y * size + x] = v;
-    }
-  }
-  const data = new Uint8Array(size * size * 4);
-  const strength = 2.2;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const at = (i, j) => h[((j + size) % size) * size + ((i + size) % size)];
-      const dx = (at(x + 1, y) - at(x - 1, y)) * strength;
-      const dy = (at(x, y + 1) - at(x, y - 1)) * strength;
-      const len = Math.hypot(dx, dy, 1);
-      const k = (y * size + x) * 4;
-      data[k] = ((-dx / len) * 0.5 + 0.5) * 255;
-      data[k + 1] = ((-dy / len) * 0.5 + 0.5) * 255;
-      data[k + 2] = ((1 / len) * 0.5 + 0.5) * 255;
-      data[k + 3] = 255;
-    }
-  }
-  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.magFilter = THREE.LinearFilter;
-  tex.minFilter = THREE.LinearMipmapLinearFilter;
-  tex.generateMipmaps = true;
-  tex.anisotropy = 8;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-/** Alpine lake surface: deep blue-green with drifting ripples that catch the sun. */
-export function makeLakeMaterial() {
-  lakeNormals = makeRippleNormalMap();
-  lakeNormals.repeat.set(90, 90);
-  return new THREE.MeshStandardMaterial({
-    color: 0x1f6f8c,
-    roughness: 0.3,
-    metalness: 0.1,
-    normalMap: lakeNormals,
-    normalScale: new THREE.Vector2(0.26, 0.26),
-  });
 }
 
 /** Opt every lit, opaque mesh under `root` into casting and receiving shadows. */
@@ -835,7 +844,7 @@ export function buildWinterCountryside(group) {
   for (const [cx, cz] of [[-190, 0], [190, -140], [-170, 180], [170, 140]]) {
     for (let i = 0; i < 3; i++) {
       const x = cx + (i - 1) * 18, z = cz + (rng() - 0.5) * 22;
-      addChalet(buf, x, 0, z, 0.8 + rng() * 0.2, rng() * 0.4, rng, true);
+      addChalet(buf, x, 0, z, 0.8 + rng() * 0.2, rng() * 0.4, rng, 'winter');
       for (let j = 0; j < 5; j++) addFir(buf, x + (rng() - 0.5) * 16, 0, z + 14 + rng() * 12, 0.7 + rng() * 0.3, rng, true);
     }
   }

@@ -51,48 +51,32 @@ renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 const scene = new THREE.Scene();
-// Sky gradient background.
-{
-  const skyCanvas = document.createElement('canvas');
-  skyCanvas.width = 1;
-  skyCanvas.height = 256;
-  const ctx = skyCanvas.getContext('2d');
-  const grad = ctx.createLinearGradient(0, 0, 0, 256);
-  // Crisp alpine day: deep zenith blue fading to a pale haze at the horizon.
-  grad.addColorStop(0, '#2f6fb8');
-  grad.addColorStop(0.45, '#6fa9dc');
-  grad.addColorStop(0.8, '#b9d9ef');
-  grad.addColorStop(1, '#dcecf6');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 1, 256);
-  const tex = new THREE.CanvasTexture(skyCanvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  scene.background = tex;
-}
-scene.fog = new THREE.Fog(0xc9e0ee, 760, 2300);
+scene.fog = new THREE.Fog(0xc9e0ee, 285, 2090);
 
 const camera = new THREE.PerspectiveCamera(
   50, window.innerWidth / window.innerHeight, 2, 4000,
 );
-camera.position.set(0, 410, 355);
-camera.lookAt(0, 20, 0);
+const scenicCamera = new THREE.Vector3(193, 118, 307);
+const scenicTarget = new THREE.Vector3(0, 67, 0);
+camera.position.copy(scenicCamera);
+camera.lookAt(scenicTarget);
 
 const controls = new OrbitControls(camera, canvas);
-controls.target.set(0, 20, 0);
+controls.target.copy(scenicTarget);
 controls.enableDamping = true;
 controls.dampingFactor = 0.08;
 controls.maxPolarAngle = Math.PI / 2 - 0.05;
 controls.minDistance = 18;
 controls.maxDistance = 900;
 
-// Alpine daylight: cool sky fill, meadow-green bounce, warm low sun.
-const hemisphere = new THREE.HemisphereLight(0xcfe6ff, 0x3f5a34, 0.78);
+// Daylight with cool skylight and a warm, directional key.
+const hemisphere = new THREE.HemisphereLight(0xd5e9ff, 0x3f5a34, 1.43);
 scene.add(hemisphere);
-scene.add(new THREE.AmbientLight(0x8094a8, 0.2));
-// Mid-afternoon sun (~37° up) so peaks, trees and terminals throw long,
+scene.add(new THREE.AmbientLight(0xb7c9d8, 0.09));
+// Mid-afternoon sun (~16° up) so peaks, trees and terminals throw long,
 // readable shadows; aircraft shadows on the lake show their altitude.
-const sun = new THREE.DirectionalLight(0xfff0d8, 1.85);
-sun.position.set(360, 330, 240);
+const sun = new THREE.DirectionalLight(0xfff0d8, 3.35);
+sun.position.set(-429, 157, -325);
 sun.castShadow = true;
 const shadowRes = Math.min(4096, renderer.capabilities.maxTextureSize || 2048);
 sun.shadow.mapSize.set(shadowRes, shadowRes);
@@ -111,7 +95,7 @@ sun.shadow.radius = 3;
 scene.add(sun);
 const staticShadows = cacheStaticShadows(renderer, sun);
 window.addEventListener('skywatch-theme-change', staticShadows.invalidate);
-const rim = new THREE.DirectionalLight(0x9cc8f0, 0.4);
+const rim = new THREE.DirectionalLight(0xa1c9f6, 0.32);
 rim.position.set(-260, 180, -240);
 scene.add(rim);
 
@@ -129,10 +113,103 @@ let themeStorage;
 try { themeStorage = window.localStorage; } catch { /* disabled storage */ }
 const themeState = createThemeState(bootConfig.theme, themeStorage);
 const environment = createEnvironment({ scene, sun, hemisphere, state: themeState });
+const disposeSky = addSky(themeState);
 const disposeThemePicker = setupThemePicker(themeState);
 window.addEventListener('pagehide', event => {
-  if (!event.persisted) { disposeThemePicker(); environment.dispose(); }
+  if (!event.persisted) {
+    disposeSky();
+    disposeThemePicker();
+    environment.dispose();
+  }
 });
+
+function addSky(state) {
+  const zenithByTheme = { alpine: 0x246eae, tropical: 0x368fbf, winter: 0x7797b7 };
+  const geometry = new THREE.SphereGeometry(1, 32, 16);
+  const material = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    toneMapped: false,
+    uniforms: {
+      zenith: { value: new THREE.Color() },
+      horizon: { value: scene.fog.color },
+      sunColor: { value: sun.color },
+      sunDirection: { value: sun.position.clone().normalize() },
+      cloudCover: { value: 0.0 },
+    },
+    vertexShader: `
+      varying vec3 worldRay;
+      void main() {
+        worldRay = position;
+        vec4 clip = projectionMatrix * viewMatrix * vec4(position, 0.0);
+        // Camera rotation only, at the far plane so terrain occludes the sky.
+        gl_Position = clip.xyww;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 worldRay;
+      uniform vec3 zenith, horizon, sunColor, sunDirection;
+      uniform float cloudCover;
+
+      float hash(vec2 p) {
+        p = fract(p * vec2(0.1031, 0.11369));
+        p += dot(p, p.yx + 19.19);
+        return fract((p.x + p.y) * p.x);
+      }
+
+      float noise(vec2 p) {
+        vec2 cell = floor(p);
+        vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash(cell), hash(cell + vec2(1.0, 0.0)), f.x),
+          mix(hash(cell + vec2(0.0, 1.0)), hash(cell + 1.0), f.x), f.y);
+      }
+
+      void main() {
+        vec3 ray = normalize(worldRay);
+        float elevation = ray.y;
+        float towardSun = max(dot(ray, sunDirection), 0.0);
+        vec3 color = mix(horizon, zenith, smoothstep(0.0, 0.35, elevation));
+        color += (sunColor - color) * (0.48 * pow(towardSun, 14.0)) *
+          smoothstep(-0.12, 0.17, elevation);
+
+        if (elevation > 0.035) {
+          // Layered noise sampled at the ray's intersection with a high cloud deck.
+          vec2 p = ray.xz / elevation * vec2(1.2, 2.0) + vec2(11.3, 8.4);
+          float shape = 0.56 * noise(p) + 0.26 * noise(p.yx * 2.16 + 8.1);
+          shape += 0.12 * noise(p * 4.37 + 2.8) + 0.06 * noise(p.yx * 9.14);
+          float cloud = smoothstep(0.60 - cloudCover, 0.74 - cloudCover, shape);
+          float mist = smoothstep(0.035, 0.18, elevation);
+          vec3 shade = mix(horizon, vec3(0.99, 0.98, 0.95),
+            smoothstep(0.56, 0.80, shape) * 0.74 + 0.20 * towardSun);
+          color = mix(color, shade, cloud * mist * 0.9);
+        }
+        // Warm forward scattering and a bright solar disc behind the ridgeline.
+        float angle = length(ray - sunDirection);
+        vec3 amber = vec3(1.0, 0.51, 0.20);
+        color = mix(color, amber, 0.44 * exp(-3.8 * angle));
+        color += vec3(1.0, 0.76, 0.43) * (0.86 * exp(-11.0 * angle)
+          + 0.6 * exp(-42.0 * angle) + 1.0 - smoothstep(0.017, 0.020, angle));
+        gl_FragColor = vec4(color, 1.0);
+        #include <colorspace_fragment>
+      }
+    `,
+  });
+  const sky = new THREE.Mesh(geometry, material);
+  sky.frustumCulled = false;
+  sky.renderOrder = 1000;
+  scene.add(sky);
+  const unsubscribe = state.subscribe(theme => {
+    material.uniforms.zenith.value.setHex(zenithByTheme[theme]);
+    material.uniforms.cloudCover.value = theme === 'winter' ? 0.085 : 0.025;
+  });
+  return () => {
+    unsubscribe();
+    sky.removeFromParent();
+    geometry.dispose();
+    material.dispose();
+  };
+}
 
 /* ----------------------------------------------------- runway events */
 
@@ -203,7 +280,9 @@ function makeSmoothPaintMaterial(color, { ribbon = false, offset = -3 } = {}) {
     color,
     ...(map ? { map, transparent: true, depthWrite: false } : {}),
     polygonOffset: true,
-    polygonOffsetFactor: offset,
+    // Slope bias grows without bound at grazing angles, pulling paint
+    // through wheels and lights. Use a fixed depth-buffer bias instead.
+    polygonOffsetFactor: 0,
     polygonOffsetUnits: offset,
   });
 }
@@ -225,9 +304,8 @@ window.addEventListener('skywatch-theme-change', () => {
 });
 const radars = [];
 
-// Emit deduplicated pavement and centerline ribbons for all routes on an
-// airport so shared trunks render once with zero coplanar Z-fighting.
-function addRoundedGroundRoutes(island, specs, pavement, paint) {
+// Pave every manoeuvre, but paint only the main taxi lanes.
+function addRoundedGroundRoutes(island, specs, pavement, paint, lanes) {
   const polylines = specs.map(([vertices, width = 12, endHeading, startHeading]) => {
     const start = vertices[0], end = vertices.at(-1);
     const runwayExit = (start[0] === 56 && start[1] === -66) || (start[0] === 4 && start[1] === -30.5);
@@ -242,7 +320,7 @@ function addRoundedGroundRoutes(island, specs, pavement, paint) {
   });
   const pavementMat = pavement.clone();
   pavementMat.polygonOffset = true;
-  pavementMat.polygonOffsetFactor = -1;
+  pavementMat.polygonOffsetFactor = 0;
   pavementMat.polygonOffsetUnits = -1;
   // Group deduplication by pavement width (typically all 12u).
   const byWidth = new Map();
@@ -255,7 +333,7 @@ function addRoundedGroundRoutes(island, specs, pavement, paint) {
     slabs.renderOrder = 1;
     island.add(slabs);
   }
-  const lines = routeRibbons(THREE, dedupePolylines(polylines.map((r) => r.points)), 0.7, TARMAC_TOP_Y + 0.09, paint);
+  const lines = routeRibbons(THREE, lanes.map(vertices => productionRoute(vertices, {})), 0.48, TARMAC_TOP_Y + 0.09, paint);
   lines.renderOrder = 3;
   island.add(lines);
 }
@@ -275,8 +353,7 @@ function buildReaperRamp(island, { pad, slots, hold, hangars }) {
     slab.position.set(x, slab.position.y, z);
     island.add(slab);
   }
-  // Stand boxes: a violet "R" stand outline per slot (curved yellow lead-in
-  // lines are painted by the deduplicated ground-route ribbons).
+  // Stand boxes: a violet "R" stand outline per slot.
   for (const [x, z, heading] of slots) {
     const dir = Math.cos(heading) >= 0 ? 1 : -1; // nose toward the lane
     island.add(makeMarking(0.6, 18, x - dir * 7, z, markY, violet));
@@ -327,7 +404,7 @@ function buildHomeAirport(ap) {
   const glassMat = new THREE.MeshStandardMaterial({ color: 0x7fd4f0, roughness: 0.2, metalness: 0.45 });
   const lineMat = makeSmoothPaintMaterial(0xe6eae0, { offset: -2 });
   const yellowLineMat = makeSmoothPaintMaterial(0xffc857, { offset: -2 });
-  const yellowRibbonMat = makeSmoothPaintMaterial(0xffc857, { ribbon: true, offset: -3 });
+  const yellowRibbonMat = makeSmoothPaintMaterial(0xe3b75d, { ribbon: true, offset: -3 });
   const redBoxMat = makeSmoothPaintMaterial(0xd93829, { offset: -2 });
 
   // Alpine island: pebble shore, meadows and fir forest, the Tower on a
@@ -422,10 +499,10 @@ function buildHomeAirport(ap) {
   // Runway edge lines, centreline dashes & threshold piano keys.
   const markY = TARMAC_TOP_Y + 0.08;
   for (const side of [-9.0, 9.0]) {
-    island.add(makeMarking(0.65, 130, 56 + side, -10, markY, lineMat));
+    island.add(makeMarking(0.42, 130, 56 + side, -10, markY, lineMat));
   }
-  for (let i = 0; i < 11; i++) {
-    island.add(makeMarking(1.1, 6.0, 56, -58 + i * 10, markY, lineMat));
+  for (let i = 0; i < 7; i++) {
+    island.add(makeMarking(1.15, 8, 56, -58 + i * 16, markY, lineMat));
   }
   for (const endZ of [-70, 50]) {
     for (let k = -2; k <= 2; k++) {
@@ -441,8 +518,7 @@ function buildHomeAirport(ap) {
   taxiway.position.z = -8;
   island.add(taxiway);
 
-  // Taxiway Alpha blue edge lights (yellow centerline is painted cleanly by
-  // the deduplicated rounded ground routes below).
+  // Taxiway Alpha blue edge lights.
   const blueLightMat = new THREE.MeshBasicMaterial({ color: 0x38a6ff });
   const amberLightMat = new THREE.MeshBasicMaterial({ color: 0xffb830 });
   for (let tz = -68; tz <= 52; tz += 15) {
@@ -455,26 +531,28 @@ function buildHomeAirport(ap) {
 
   // Three paved taxiway connectors linking Taxiway Alpha <-> Runway 36:
   // North exit (z=-66), Midfield (z=-10), and wide South Departure Holding Bay (z=46).
+  // Terminate the slabs at the runway edge (x=66). Coplanar faces of
+  // different colours otherwise trade pixels as the camera moves.
   for (const cz of [-66, -10]) {
-    const conn = makeDeckSlab(16, 12, TARMAC_TOP_Y, 0.4, taxiMat);
-    conn.position.set(71.5, conn.position.y, cz);
+    const conn = makeDeckSlab(10, 12, TARMAC_TOP_Y, 0.4, taxiMat);
+    conn.position.set(71, conn.position.y, cz);
     island.add(conn);
   }
-  // Midfield connector line (north z=-66 uses the smooth curved exit ribbon).
-  island.add(makeMarking(20, 0.7, 72, -10, markY, yellowLineMat));
+  // Midfield connector line.
+  island.add(makeMarking(18, 0.48, 75, -10, markY, yellowLineMat));
 
   // Arrival return loop passes north of Alpha's six holding slots.
   // Matches the server route: (56,-66) -> (70,-66) -> (70,-88)
   // -> (103,-88) -> apron. Departures keep the south threshold entrance.
-  for (const [w, h, x, z] of [[14, 22, 70, -77], [33, 12, 86.5, -88]]) {
+  for (const [w, h, x, z] of [[11, 11, 71.5, -71.5], [14, 11, 70, -82.5], [33, 12, 86.5, -88]]) {
     const loop = makeDeckSlab(w, h, TARMAC_TOP_Y, 0.4, taxiMat);
     loop.position.set(x, loop.position.y, z);
     island.add(loop);
   }
 
-  // Wide South Departure Holding Bay at [74, 46] with hold-short bars & guard lights.
-  const holdBay = makeDeckSlab(24, 22, TARMAC_TOP_Y, 0.4, taxiMat);
-  holdBay.position.set(74, holdBay.position.y, 46);
+  // Wide South Departure Holding Bay at [76, 46] with hold-short bars & guard lights.
+  const holdBay = makeDeckSlab(20, 22, TARMAC_TOP_Y, 0.4, taxiMat);
+  holdBay.position.set(76, holdBay.position.y, 46);
   island.add(holdBay);
   island.add(makeMarking(0.65, 18, 68.2, 46, markY, yellowLineMat));
   island.add(makeMarking(0.65, 18, 69.3, 46, markY, yellowLineMat));
@@ -500,8 +578,8 @@ function buildHomeAirport(ap) {
     bridgePad.position.set(95, bridgePad.position.y, cz);
     island.add(bridgePad);
   }
-  // Midfield apron bridge line (north z=-66 & south z=46 use curved route ribbons).
-  island.add(makeMarking(19, 0.7, 93.5, -10, markY, yellowLineMat));
+  // Midfield apron bridge line.
+  island.add(makeMarking(19, 0.48, 93.5, -10, markY, yellowLineMat));
 
   // Extended Terminal Concourse + central glass atrium along x = 139.
   const terminal = new THREE.Mesh(new THREE.BoxGeometry(10, 6.4, 186), terminalMat);
@@ -514,8 +592,7 @@ function buildHomeAirport(ap) {
   terminalGlass.position.set(133.8, TARMAC_TOP_Y + 3.8, 0);
   island.add(terminalGlass);
 
-  // Gate stand stop bars + jetbridges for all 10 gates (lead-in lines come from
-  // the curved route ribbons so there are no width steps or double-painted bars).
+  // Gate stand stop bars + jetbridges for all 10 gates.
   const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x9aa9b5, roughness: 0.5, metalness: 0.3 });
   for (const [gx, gz] of ap.gates) {
     island.add(makeMarking(5.5, 0.7, gx + 2.75, gz, markY, yellowLineMat));
@@ -561,6 +638,11 @@ function buildHomeAirport(ap) {
     homeRoutes.map((r) => (Array.isArray(r[0][0]) ? r : [r])),
     taxiMat,
     yellowRibbonMat,
+    [
+      [[66, -66], [84, -66], [84, 46], [66, 46]],
+      [[103, -88], [103, 46], [84, 46]],
+      [[84, -126], [84, -88], [103, -88]],
+    ],
   );
   // Airport name banner above the tower.
   const label = makeBannerLabel(ap.name.toUpperCase(), 0xffffff, SWISS_RED, 10);
@@ -592,7 +674,7 @@ function buildSatelliteAirport(ap, idx) {
   const glassMat = new THREE.MeshStandardMaterial({ color: 0x7fd4f0, roughness: 0.2, metalness: 0.45 });
   const lineMat = makeSmoothPaintMaterial(0xe6eae0, { offset: -2 });
   const yellowLineMat = makeSmoothPaintMaterial(0xffc857, { offset: -2 });
-  const yellowRibbonMat = makeSmoothPaintMaterial(0xffc857, { ribbon: true, offset: -3 });
+  const yellowRibbonMat = makeSmoothPaintMaterial(0xe3b75d, { ribbon: true, offset: -3 });
 
   // Alpine islet: the tower on a grassy knoll west of the runway, a small
   // rocky peak (snow-dusted) to one side, firs and a chalet or two.
@@ -656,10 +738,10 @@ function buildSatelliteAirport(ap, idx) {
 
   const markY = TARMAC_TOP_Y + 0.08;
   for (const side of [-6.7, 6.7]) {
-    island.add(makeMarking(0.5, 70, 4 + side, 0, markY, lineMat));
+    island.add(makeMarking(0.36, 70, 4 + side, 0, markY, lineMat));
   }
-  for (let i = 0; i < 6; i++) {
-    island.add(makeMarking(0.9, 4.6, 4, -27 + i * 10.5, markY, lineMat));
+  for (let i = 0; i < 5; i++) {
+    island.add(makeMarking(0.9, 5.5, 4, -24 + i * 12, markY, lineMat));
   }
   for (const endZ of [-33, 33]) {
     for (const k of [-2, -1, 1, 2]) {
@@ -667,7 +749,7 @@ function buildSatelliteAirport(ap, idx) {
     }
   }
 
-  // Painted lead-in/lead-off lines matching the server's satellite routes:
+  // Paved connectors matching the server's satellite routes:
   // departures join at the south threshold (z = 30) from the apron lane
   // (x = 16); arrivals vacate at the far (north) end (z = -30.5).
   for (const z of [30, -30.5]) {
@@ -722,7 +804,10 @@ function buildSatelliteAirport(ap, idx) {
     satRoutes.push([[[30, z], [16, z], [16, 30]], 12, Math.PI, Math.PI]);
     satRoutes.push([[[16, 30], [16, z], [30, z]], 12, Math.PI, Math.PI]);
   }
-  addRoundedGroundRoutes(island, satRoutes, apronMat, yellowRibbonMat);
+  addRoundedGroundRoutes(island, satRoutes, apronMat, yellowRibbonMat, [
+    [[16, -66], [16, 30], [12, 30]],
+    [[12, -30.5], [16, -30.5]],
+  ]);
   // Device name banner (updated dynamically when online/offline changes).
   const label = makeBannerLabel(
     ap.online ? ap.name.toUpperCase() : `${ap.name.toUpperCase()} (OFF)`,
@@ -942,7 +1027,7 @@ const meshes = new Map();
 const BANNER_FONT = '700 64px "Helvetica Neue", Helvetica, "Nimbus Sans", Arial, sans-serif';
 const BANNER_TRACKING = 4; // px of letter-spacing at 64px — airy Swiss caps
 
-function makeBannerLabel(text, tint = 0xe8ffff, fill = null, height = 7) {
+function bannerMap(text, tint, fill) {
   const c = document.createElement('canvas');
   const ctx = c.getContext('2d');
   ctx.font = BANNER_FONT;
@@ -955,7 +1040,12 @@ function makeBannerLabel(text, tint = 0xe8ffff, fill = null, height = 7) {
   ctx.fillStyle = fill === null
     ? 'rgba(20, 22, 24, 0.66)'
     : '#' + new THREE.Color(fill).getHexString();
-  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.beginPath();
+  ctx.roundRect(0, 0, c.width, c.height, 18);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,.35)';
+  ctx.lineWidth = 6;
+  ctx.stroke();
   ctx.font = BANNER_FONT;
   ctx.letterSpacing = `${BANNER_TRACKING}px`;
   ctx.fillStyle = '#' + new THREE.Color(tint).getHexString();
@@ -967,6 +1057,12 @@ function makeBannerLabel(text, tint = 0xe8ffff, fill = null, height = 7) {
   const map = new THREE.CanvasTexture(c);
   map.colorSpace = THREE.SRGBColorSpace;
   map.anisotropy = 4;
+  return map;
+}
+
+function makeBannerLabel(text, tint = 0xe8ffff, fill = null, height = 7) {
+  const map = bannerMap(text, tint, fill);
+  const c = map.image;
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
     map, transparent: true, depthTest: false, toneMapped: false,
   }));
@@ -975,11 +1071,12 @@ function makeBannerLabel(text, tint = 0xe8ffff, fill = null, height = 7) {
   return sprite;
 }
 
-function formatTaskTitle(a) {
+function formatTaskTitle(a, max = a.kind === 'fighter' ? 22 : 28) {
   const raw = (a.title || '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
   if (!raw) return a.callsign;
-  const max = a.kind === 'fighter' ? 22 : 28;
-  return raw.length > max ? raw.slice(0, max - 1).trimEnd() + '…' : raw;
+  if (raw.length <= max) return raw;
+  const chars = Array.from(raw);
+  return chars.length > max ? chars.slice(0, max - 1).join('').trimEnd() + '…' : raw;
 }
 
 const LABEL_WIDTH = 512;
@@ -1023,7 +1120,7 @@ function drawAircraftLabel(ctx, width, height, a, accentHex) {
   ctx.fillStyle = a.state === 'parked' ? '#b3bec8' : '#eef8ff';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(taskText, 28, 37);
+  ctx.fillText(taskText, 28, 37, 466);
 
   // Secondary line: callsign + role/state.
   let stateLabel;
@@ -1048,7 +1145,7 @@ function drawAircraftLabel(ctx, width, height, a, accentHex) {
   const sub = `${a.callsign} · ${stateLabel}`;
   ctx.font = 'bold 21px "IBM Plex Mono", ui-monospace, monospace';
   ctx.fillStyle = accent;
-  ctx.fillText(sub, 28, 74);
+  ctx.fillText(sub, 28, 74, 466);
 }
 
 const REAPER_ACCENT = 0xa996ff; // lavender: scheduled jobs, never thread states
@@ -1089,11 +1186,21 @@ function updateAircraftLabel(entry, a) {
     entry.labelCtx = c.getContext('2d');
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
+    entry.detailMap = tex;
     entry.label.material.map = tex;
     entry.label.material.needsUpdate = true;
   }
   drawAircraftLabel(entry.labelCtx, LABEL_WIDTH, LABEL_HEIGHT, a, accent);
-  entry.label.material.map.needsUpdate = true;
+  entry.detailMap.needsUpdate = true;
+  const short = a.state === 'parked' || a.state === 'ready' || a.kind === 'fighter';
+  const title = formatTaskTitle(a, short ? 17 : 32);
+  const compactKey = `${title}|${accent}`;
+  if (entry.compactKey !== compactKey) {
+    entry.compactKey = compactKey;
+    entry.titleMap?.dispose();
+    entry.titleMap = bannerMap(title, new THREE.Color(accent).lerp(new THREE.Color(0xffffff), 0.62), 0x0a1c2c);
+    entry.label.material.map = entry.detailMap;
+  }
 }
 
 const NOOP_RAYCAST = () => {};
@@ -1629,7 +1736,7 @@ function ensureMesh(a) {
   }
 
   const label = new THREE.Sprite(new THREE.SpriteMaterial({
-    transparent: true, depthTest: false,
+    transparent: true, depthTest: false, toneMapped: false,
   }));
   const lw = a.kind === 'tanker' ? 44 : (flagship ? 42 : (a.kind === 'fighter' ? 28 : 38));
   const lh = lw * (104 / 512);
@@ -1721,6 +1828,9 @@ function disposeMesh(id) {
   if (entry.landingLights) {
     entry.landingLights.dispose();
   }
+  // The traversal disposes the visible map. Release the other level of detail.
+  const inactiveMap = entry.label.material.map === entry.detailMap ? entry.titleMap : entry.detailMap;
+  inactiveMap.dispose();
   scene.remove(entry.group);
   entry.group.traverse((o) => {
     // THREE.Sprite shares a singleton BufferGeometry across all sprites.
@@ -1833,7 +1943,7 @@ function updateFollowBadge(a) {
     followEl.hidden = true;
     return;
   }
-  followEl.textContent = `FOLLOWING: ${formatTaskTitle(a)}  ×`;
+  followEl.textContent = `${formatTaskTitle(a, Infinity)}  ·  ${a.callsign}  ·  ${a.state.toUpperCase()}  ×`;
   followEl.hidden = false;
 }
 
@@ -1872,6 +1982,36 @@ followEl.addEventListener('click', () => {
   stopFollow(true);
   closeRadio();
 });
+
+function showOverview() {
+  stopFollow(false);
+  airportGlideTarget = null;
+  returnOverview = true;
+}
+
+const activityToggle = document.getElementById("activity-toggle");
+activityToggle.addEventListener("click", () => {
+  const ticker = document.getElementById("ticker");
+  ticker.hidden = !ticker.hidden;
+  activityToggle.setAttribute("aria-expanded", String(!ticker.hidden));
+});
+
+document.getElementById('scenic-view').addEventListener('click', () => {
+  stopFollow(false);
+  returnOverview = false;
+  airportGlideTarget = { cam: scenicCamera, target: scenicTarget };
+});
+const compass = document.querySelector('#overview svg');
+document.getElementById('overview').addEventListener('click', showOverview);
+for (const [id, ratio] of [['zoom-in', 0.8], ['zoom-out', 1.25]]) {
+  document.getElementById(id).addEventListener('click', () => {
+    followSwoop = returnOverview = false;
+    airportGlideTarget = null;
+    camera.position.sub(controls.target).multiplyScalar(ratio)
+      .clampLength(controls.minDistance, controls.maxDistance).add(controls.target);
+    controls.update();
+  });
+}
 
 /* ------------------------------------------------------ keyboard camera */
 // Arrows orbit around the current target (the followed aircraft when in
@@ -1921,9 +2061,7 @@ window.addEventListener('keydown', (ev) => {
   }
   if (ev.key === 'Home') {
     ev.preventDefault();
-    stopFollow(false);
-    airportGlideTarget = null;
-    returnOverview = true;
+    showOverview();
     return;
   }
   const key = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
@@ -2025,7 +2163,7 @@ function connect() {
 
   ws.addEventListener('open', () => {
     statusEl.textContent = 'connected';
-    statusEl.classList.remove('error');
+    statusEl.classList.remove('error', 'connecting');
   });
   ws.addEventListener('message', (ev) => {
     let frame;
@@ -2317,6 +2455,12 @@ function pickAircraftAt(clientX, clientY) {
   const localX = clientX - rect.left;
   const localY = clientY - rect.top;
 
+  // Title sprites draw above the scene, including aircraft in front of them.
+  for (const title of placedTitles) {
+    if (Math.abs(localX - title.x) <= title.width / 2 && Math.abs(localY - title.y) <= title.height / 2
+        && meshes.has(title.id)) return title.id;
+  }
+
   pointer.set(
     (localX / rect.width) * 2 - 1,
     -(localY / rect.height) * 2 + 1,
@@ -2440,6 +2584,51 @@ canvas.addEventListener('pointerup', (ev) => {
 const currentSnapshot = new Map();
 const clock = new THREE.Clock();
 let lastSnapshotAt = 0;
+
+const _labelView = new THREE.Vector3();
+const titleRects = [];
+const placedTitles = [];
+
+// Offset the sprite anchor so the renderer and raycaster use the same bounds.
+// Ground traffic and wingmen can be only a few screen pixels apart.
+function spaceTaskTitles() {
+  titleRects.length = 0;
+  camera.updateMatrixWorld();
+  for (const [id, entry] of meshes) {
+    const label = entry.label;
+    label.center.set(0.5, 0.5);
+    if (label.material.opacity <= 0.05) continue;
+    const point = label.getWorldPosition(_labelView).applyMatrix4(camera.matrixWorldInverse);
+    if (point.z >= -camera.near) continue;
+    const pixels = innerHeight * camera.projectionMatrix.elements[5] * entry.scale / (-2 * point.z);
+    point.applyMatrix4(camera.projectionMatrix);
+    if (Math.abs(point.x) > 1.2 || Math.abs(point.y) > 1.1) continue;
+    const rect = entry.titleRect ??= {};
+    rect.x = (point.x + 1) * innerWidth / 2;
+    rect.y = (1 - point.y) * innerHeight / 2;
+    rect.width = label.scale.x * pixels;
+    rect.height = label.scale.y * pixels;
+    rect.label = label;
+    rect.id = id;
+    rect.focus = label.material.map === entry.detailMap;
+    titleRects.push(rect);
+  }
+  titleRects.sort((a, b) => Number(b.focus) - Number(a.focus) || b.y - a.y);
+  placedTitles.length = 0;
+  for (const rect of titleRects) {
+    const original = rect.y;
+    for (const other of placedTitles) {
+      if (Math.abs(rect.x - other.x) >= (rect.width + other.width) / 2 + 3) continue;
+      const gap = (rect.height + other.height) / 2 + 2;
+      if (Math.abs(rect.y - other.y) < gap) rect.y = other.y - gap;
+    }
+    rect.label.center.y += (original - rect.y) / rect.height;
+    // Keep the actual positions in bottom-to-top order after displacement.
+    let index = placedTitles.length;
+    while (index && placedTitles[index - 1].y < rect.y) index--;
+    placedTitles.splice(index, 0, rect);
+  }
+}
 
 function animate() {
   requestAnimationFrame(animate);
@@ -2615,16 +2804,19 @@ function animate() {
       }
     }
     if (entry.labelBaseScale) {
-      const factor = isAlertHovered ? 1.28 : 1;
-      const targetX = entry.labelBaseScale.x * factor;
-      const targetY = entry.labelBaseScale.y * factor;
-      if (reduceMotion) {
-        entry.label.scale.set(targetX, targetY, 1);
-      } else {
-        const lk = 1 - Math.exp(-12 * dt);
-        entry.label.scale.x += (targetX - entry.label.scale.x) * lk;
-        entry.label.scale.y += (targetY - entry.label.scale.y) * lk;
-      }
+      // Keep the task title readable even when the two-line plate is too small.
+      const depth = -_labelView.copy(entry.group.position).applyMatrix4(camera.matrixWorldInverse).z;
+      const unitsPerPixel = 2 * Math.max(1, depth) / (camera.projectionMatrix.elements[5] * innerHeight);
+      const localPixel = unitsPerPixel / entry.scale;
+      const small = entry.kind === 'fighter' || entry.state === 'parked' || entry.state === 'ready';
+      const compact = !isAlertHovered && followId !== id
+        && (small || followId !== null || entry.labelBaseScale.x < 175 * localPixel);
+      const map = compact ? entry.titleMap : entry.detailMap;
+      entry.label.material.map = map;
+      const height = compact
+        ? (small ? 17 : 21) * localPixel
+        : THREE.MathUtils.clamp(entry.labelBaseScale.y, 35 * localPixel, 48 * localPixel);
+      entry.label.scale.set(height * map.image.width / map.image.height, height, 1);
     }
   }
 
@@ -2652,6 +2844,7 @@ function animate() {
     radar.rotation.y = now * 0.8;
   }
   updateAlpine(now);
+  environment.updateLake(reduceMotion ? 0 : now);
 
   for (const ap of airportGroups.values()) {
     const isApHovered = hoveredAlertAirportId === ap.id;
@@ -2706,6 +2899,8 @@ function animate() {
 
   applyKeyboardCamera(dt);
   controls.update();
+  compass.style.transform = `rotate(${controls.getAzimuthalAngle()}rad)`;
+  spaceTaskTitles();
   renderer.render(scene, camera);
 }
 
