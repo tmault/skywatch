@@ -1071,11 +1071,12 @@ function makeBannerLabel(text, tint = 0xe8ffff, fill = null, height = 7) {
   return sprite;
 }
 
-function formatTaskTitle(a) {
+function formatTaskTitle(a, max = a.kind === 'fighter' ? 22 : 28) {
   const raw = (a.title || '').replace(/\*\*/g, '').replace(/\s+/g, ' ').trim();
   if (!raw) return a.callsign;
-  const max = a.kind === 'fighter' ? 22 : 28;
-  return raw.length > max ? raw.slice(0, max - 1).trimEnd() + '…' : raw;
+  if (raw.length <= max) return raw;
+  const chars = Array.from(raw);
+  return chars.length > max ? chars.slice(0, max - 1).join('').trimEnd() + '…' : raw;
 }
 
 const LABEL_WIDTH = 512;
@@ -1191,11 +1192,13 @@ function updateAircraftLabel(entry, a) {
   }
   drawAircraftLabel(entry.labelCtx, LABEL_WIDTH, LABEL_HEIGHT, a, accent);
   entry.detailMap.needsUpdate = true;
-  const compactKey = `${a.callsign}|${accent}`;
+  const short = a.state === 'parked' || a.state === 'ready' || a.kind === 'fighter';
+  const title = formatTaskTitle(a, short ? 17 : 32);
+  const compactKey = `${title}|${accent}`;
   if (entry.compactKey !== compactKey) {
     entry.compactKey = compactKey;
-    entry.callsignMap?.dispose();
-    entry.callsignMap = bannerMap(a.callsign, accent, 0x0a1c2c);
+    entry.titleMap?.dispose();
+    entry.titleMap = bannerMap(title, new THREE.Color(accent).lerp(new THREE.Color(0xffffff), 0.62), 0x0a1c2c);
     entry.label.material.map = entry.detailMap;
   }
 }
@@ -1826,7 +1829,7 @@ function disposeMesh(id) {
     entry.landingLights.dispose();
   }
   // The traversal disposes the visible map. Release the other level of detail.
-  const inactiveMap = entry.label.material.map === entry.detailMap ? entry.callsignMap : entry.detailMap;
+  const inactiveMap = entry.label.material.map === entry.detailMap ? entry.titleMap : entry.detailMap;
   inactiveMap.dispose();
   scene.remove(entry.group);
   entry.group.traverse((o) => {
@@ -1940,7 +1943,7 @@ function updateFollowBadge(a) {
     followEl.hidden = true;
     return;
   }
-  followEl.textContent = `FOLLOWING: ${formatTaskTitle(a)}  ×`;
+  followEl.textContent = `${formatTaskTitle(a, Infinity)}  ·  ${a.callsign}  ·  ${a.state.toUpperCase()}  ×`;
   followEl.hidden = false;
 }
 
@@ -2452,6 +2455,12 @@ function pickAircraftAt(clientX, clientY) {
   const localX = clientX - rect.left;
   const localY = clientY - rect.top;
 
+  // Title sprites draw above the scene, including aircraft in front of them.
+  for (const title of placedTitles) {
+    if (Math.abs(localX - title.x) <= title.width / 2 && Math.abs(localY - title.y) <= title.height / 2
+        && meshes.has(title.id)) return title.id;
+  }
+
   pointer.set(
     (localX / rect.width) * 2 - 1,
     -(localY / rect.height) * 2 + 1,
@@ -2577,6 +2586,50 @@ const clock = new THREE.Clock();
 let lastSnapshotAt = 0;
 
 const _labelView = new THREE.Vector3();
+const titleRects = [];
+const placedTitles = [];
+
+// Offset the sprite anchor so the renderer and raycaster use the same bounds.
+// Ground traffic and wingmen can be only a few screen pixels apart.
+function spaceTaskTitles() {
+  titleRects.length = 0;
+  camera.updateMatrixWorld();
+  for (const [id, entry] of meshes) {
+    const label = entry.label;
+    label.center.set(0.5, 0.5);
+    if (label.material.opacity <= 0.05) continue;
+    const point = label.getWorldPosition(_labelView).applyMatrix4(camera.matrixWorldInverse);
+    if (point.z >= -camera.near) continue;
+    const pixels = innerHeight * camera.projectionMatrix.elements[5] * entry.scale / (-2 * point.z);
+    point.applyMatrix4(camera.projectionMatrix);
+    if (Math.abs(point.x) > 1.2 || Math.abs(point.y) > 1.1) continue;
+    const rect = entry.titleRect ??= {};
+    rect.x = (point.x + 1) * innerWidth / 2;
+    rect.y = (1 - point.y) * innerHeight / 2;
+    rect.width = label.scale.x * pixels;
+    rect.height = label.scale.y * pixels;
+    rect.label = label;
+    rect.id = id;
+    rect.focus = label.material.map === entry.detailMap;
+    titleRects.push(rect);
+  }
+  titleRects.sort((a, b) => Number(b.focus) - Number(a.focus) || b.y - a.y);
+  placedTitles.length = 0;
+  for (const rect of titleRects) {
+    const original = rect.y;
+    for (const other of placedTitles) {
+      if (Math.abs(rect.x - other.x) >= (rect.width + other.width) / 2 + 3) continue;
+      const gap = (rect.height + other.height) / 2 + 2;
+      if (Math.abs(rect.y - other.y) < gap) rect.y = other.y - gap;
+    }
+    rect.label.center.y += (original - rect.y) / rect.height;
+    // Keep the actual positions in bottom-to-top order after displacement.
+    let index = placedTitles.length;
+    while (index && placedTitles[index - 1].y < rect.y) index--;
+    placedTitles.splice(index, 0, rect);
+  }
+}
+
 function animate() {
   requestAnimationFrame(animate);
   const dt = clampFrameDt(clock.getDelta());
@@ -2751,18 +2804,18 @@ function animate() {
       }
     }
     if (entry.labelBaseScale) {
-      // A distant two-line task plate shrinks to illegible pixels. Use a
-      // single callsign until zoom or focus brings the full title into view.
+      // Keep the task title readable even when the two-line plate is too small.
       const depth = -_labelView.copy(entry.group.position).applyMatrix4(camera.matrixWorldInverse).z;
       const unitsPerPixel = 2 * Math.max(1, depth) / (camera.projectionMatrix.elements[5] * innerHeight);
       const localPixel = unitsPerPixel / entry.scale;
+      const small = entry.kind === 'fighter' || entry.state === 'parked' || entry.state === 'ready';
       const compact = !isAlertHovered && followId !== id
-        && (followId !== null || entry.labelBaseScale.x < 145 * localPixel);
-      const map = compact ? entry.callsignMap : entry.detailMap;
+        && (small || followId !== null || entry.labelBaseScale.x < 175 * localPixel);
+      const map = compact ? entry.titleMap : entry.detailMap;
       entry.label.material.map = map;
       const height = compact
-        ? Math.min(17 * localPixel, entry.labelBaseScale.y * 2.5)
-        : THREE.MathUtils.clamp(entry.labelBaseScale.y, isAlertHovered ? 35 * localPixel : 0, 48 * localPixel);
+        ? (small ? 17 : 21) * localPixel
+        : THREE.MathUtils.clamp(entry.labelBaseScale.y, 35 * localPixel, 48 * localPixel);
       entry.label.scale.set(height * map.image.width / map.image.height, height, 1);
     }
   }
@@ -2847,6 +2900,7 @@ function animate() {
   applyKeyboardCamera(dt);
   controls.update();
   compass.style.transform = `rotate(${controls.getAzimuthalAngle()}rad)`;
+  spaceTaskTitles();
   renderer.render(scene, camera);
 }
 

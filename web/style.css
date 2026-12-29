@@ -924,3 +924,4 @@ button.tick-line:hover, .alert-card:hover, #activity-toggle:hover, #camera-tools
   #camera-tools button { width: 32px; }
   #activity-toggle { padding-inline: 8px; letter-spacing: .05em; }
 }
+#hud-follow { max-width: min(520px, 100%); overflow-wrap: anywhere; max-height: 18vh; overflow-y: auto; }
