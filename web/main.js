@@ -982,22 +982,23 @@ function formatTaskTitle(a) {
   return raw.length > max ? raw.slice(0, max - 1).trimEnd() + '…' : raw;
 }
 
-function buildAircraftLabelTexture(a, accentHex) {
-  const c = document.createElement('canvas');
-  c.width = 512;
-  c.height = 104;
-  const ctx = c.getContext('2d');
+const LABEL_WIDTH = 512;
+const LABEL_HEIGHT = 104;
+const _labelAccentColor = new THREE.Color();
+
+function drawAircraftLabel(ctx, width, height, a, accentHex) {
+  ctx.clearRect(0, 0, width, height);
 
   // Rounded dark pill background.
   const r = 14;
   ctx.beginPath();
   ctx.moveTo(r, 4);
-  ctx.lineTo(c.width - r, 4);
-  ctx.quadraticCurveTo(c.width - 4, 4, c.width - 4, r);
-  ctx.lineTo(c.width - 4, c.height - r);
-  ctx.quadraticCurveTo(c.width - 4, c.height - 4, c.width - r, c.height - 4);
-  ctx.lineTo(r, c.height - 4);
-  ctx.quadraticCurveTo(4, c.height - 4, 4, c.height - r);
+  ctx.lineTo(width - r, 4);
+  ctx.quadraticCurveTo(width - 4, 4, width - 4, r);
+  ctx.lineTo(width - 4, height - r);
+  ctx.quadraticCurveTo(width - 4, height - 4, width - r, height - 4);
+  ctx.lineTo(r, height - 4);
+  ctx.quadraticCurveTo(4, height - 4, 4, height - r);
   ctx.lineTo(4, r);
   ctx.quadraticCurveTo(4, 4, r, 4);
   ctx.closePath();
@@ -1005,7 +1006,7 @@ function buildAircraftLabelTexture(a, accentHex) {
   ctx.fillStyle = dim ? 'rgba(10, 18, 26, 0.68)' : 'rgba(6, 16, 26, 0.82)';
   ctx.fill();
 
-  const accent = '#' + new THREE.Color(accentHex).getHexString();
+  const accent = '#' + _labelAccentColor.setHex(accentHex).getHexString();
   ctx.strokeStyle = accent;
   ctx.globalAlpha = a.state === 'parked' ? 0.45 : 0.72;
   ctx.lineWidth = 3;
@@ -1014,7 +1015,7 @@ function buildAircraftLabelTexture(a, accentHex) {
 
   // Left accent bar.
   ctx.fillStyle = accent;
-  ctx.fillRect(10, 16, 7, c.height - 32);
+  ctx.fillRect(10, 16, 7, height - 32);
 
   // Primary line: the task title!
   const taskText = formatTaskTitle(a);
@@ -1048,10 +1049,6 @@ function buildAircraftLabelTexture(a, accentHex) {
   ctx.font = 'bold 21px "IBM Plex Mono", ui-monospace, monospace';
   ctx.fillStyle = accent;
   ctx.fillText(sub, 28, 74);
-
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  return tex;
 }
 
 const REAPER_ACCENT = 0xa996ff; // lavender: scheduled jobs, never thread states
@@ -1085,10 +1082,18 @@ function updateAircraftLabel(entry, a) {
   if (entry.labelKey === key) return;
   entry.labelKey = key;
   const accent = labelAccentFor(a);
-  const newTex = buildAircraftLabelTexture(a, accent);
-  if (entry.label.material.map) entry.label.material.map.dispose();
-  entry.label.material.map = newTex;
-  entry.label.material.needsUpdate = true;
+  if (!entry.labelCtx) {
+    const c = document.createElement('canvas');
+    c.width = LABEL_WIDTH;
+    c.height = LABEL_HEIGHT;
+    entry.labelCtx = c.getContext('2d');
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    entry.label.material.map = tex;
+    entry.label.material.needsUpdate = true;
+  }
+  drawAircraftLabel(entry.labelCtx, LABEL_WIDTH, LABEL_HEIGHT, a, accent);
+  entry.label.material.map.needsUpdate = true;
 }
 
 const NOOP_RAYCAST = () => {};
@@ -1680,14 +1685,18 @@ function ensureMesh(a) {
   return entry;
 }
 
+const _tintColor = new THREE.Color();
+
 function setColor(entry, a) {
   let colorStr = stateColor(a.state);
   if (a.kind === 'fighter' && a.state === 'cruising') {
     colorStr = '#7ce8ff';
   }
-  const hex = new THREE.Color(colorStr);
+  if (entry.tintColor === colorStr) return;
+  entry.tintColor = colorStr;
+  _tintColor.set(colorStr);
   for (const m of entry.tintMaterials) {
-    m.color.copy(hex);
+    m.color.copy(_tintColor);
   }
 }
 

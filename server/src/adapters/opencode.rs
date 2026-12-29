@@ -196,6 +196,18 @@ impl Api {
         }
         Err("OpenCode pagination exceeds limit; state retained")
     }
+    /// Fetch only the most recent page of archived sessions so newly archived
+    /// threads trigger departure without walking historical archives every poll.
+    async fn recent_archived_sessions(&self) -> Result<Vec<Session>> {
+        let page: Page<Session> = self
+            .request(
+                &["api", "session"],
+                &[("limit", "100"), ("archived", "true")],
+                None,
+            )
+            .await?;
+        Ok(page.data)
+    }
     async fn permissions(&self, id: &str) -> Result<Vec<Permission>> {
         let data: Data<Vec<Permission>> = self.get(&["api", "session", id, "permission"]).await?;
         if data.data.iter().any(|p| p.session_id != id) {
@@ -377,7 +389,7 @@ impl Api {
         .await?;
         // Listed after the live sessions so one archived in between is not missed.
         let (archived_sessions, active) = future::try_join(
-            self.sessions(true),
+            self.recent_archived_sessions(),
             self.get::<Data<HashMap<String, Value>>>(&["api", "session", "active"]),
         )
         .await?;
@@ -535,26 +547,47 @@ struct DriverState {
     attempted_permissions: HashSet<(String, String)>,
     jobs: Vec<scheduled::JobEntry>,
 }
+struct PollOutcome {
+    snapshot: Option<Snapshot>,
+    jobs: Option<Vec<scheduled::JobEntry>>,
+}
+
+async fn fetch_poll(api: &Api, world: &SharedWorld) -> PollOutcome {
+    let airports = world.lock().await.airports.clone();
+    let (snapshot, automations) = future::join(
+        tokio::time::timeout(Duration::from_secs(25), api.poll(&airports)),
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            api.get::<Data<Vec<Automation>>>(&["api", "experimental", "automation"]),
+        ),
+    )
+    .await;
+    let snapshot = match snapshot {
+        Ok(Ok(s)) => Some(s),
+        _ => None,
+    };
+    let jobs = match automations {
+        Ok(Ok(data)) => Some(data.data.into_iter().map(Automation::job).collect()),
+        _ => None,
+    };
+    PollOutcome { snapshot, jobs }
+}
+
 impl DriverState {
-    async fn refresh(&mut self, api: &Api, world: &SharedWorld) {
-        let airports = world.lock().await.airports.clone();
-        let snapshot = tokio::time::timeout(Duration::from_secs(25), api.poll(&airports)).await;
-        let Ok(Ok(snapshot)) = snapshot else {
+    async fn apply_poll_outcome(&mut self, api: &Api, world: &SharedWorld, outcome: PollOutcome) {
+        let Some(snapshot) = outcome.snapshot else {
             tracing::warn!("OpenCode refresh incomplete; retaining stale world");
             mark_stale(&mut *world.lock().await);
             self.permissions.clear();
             return;
         };
-        let mut jobs_stale = true;
-        if let Ok(Ok(data)) = tokio::time::timeout(
-            Duration::from_secs(8),
-            api.get::<Data<Vec<Automation>>>(&["api", "experimental", "automation"]),
-        )
-        .await
-        {
-            self.jobs = data.data.into_iter().map(Automation::job).collect();
-            jobs_stale = false;
-        }
+        let jobs_stale = match outcome.jobs {
+            Some(jobs) => {
+                self.jobs = jobs;
+                false
+            }
+            None => true,
+        };
         self.permissions = snapshot.permissions;
         self.attempted_permissions
             .retain(|(session, request)| self.permissions.get(session) == Some(request));
@@ -687,21 +720,34 @@ pub async fn run(
     viewers: Arc<Viewers>,
 ) {
     let api = match Api::new(config) {
-        Ok(api) => api,
+        Ok(api) => Arc::new(api),
         Err(error) => {
             tracing::error!(error);
             return;
         }
     };
     let mut state = DriverState::default();
-    let mut refreshed = Instant::now();
-    state.refresh(&api, &world).await;
+    // Run OpenCode polling in a background task so slow polls never block
+    // interactive client messages or permission replies.
+    let (poll_tx, mut poll_rx) = mpsc::channel::<PollOutcome>(2);
+    {
+        let api = Arc::clone(&api);
+        let world = Arc::clone(&world);
+        tokio::spawn(async move {
+            loop {
+                let started = Instant::now();
+                let outcome = fetch_poll(&api, &world).await;
+                let ended = Instant::now();
+                if poll_tx.send(outcome).await.is_err() {
+                    break;
+                }
+                viewers.next_poll(started, ended).await;
+            }
+        });
+    }
     loop {
         tokio::select! {
-            _ = viewers.next_poll(refreshed, refreshed) => {
-                refreshed = Instant::now();
-                state.refresh(&api, &world).await;
-            }
+            Some(outcome) = poll_rx.recv() => state.apply_poll_outcome(&api, &world, outcome).await,
             frame = rx.recv() => {
                 let Some(frame) = frame else {return};
                 let result = state.command(&api, &world, &frame).await;
@@ -1051,5 +1097,109 @@ mod tests {
             current_permission(&p, "ses-other", Some("per1")).unwrap(),
             "per1"
         );
+    }
+
+    #[tokio::test]
+    async fn poll_fetches_only_first_archived_page_and_commands_do_not_wait_for_slow_polls() {
+        use axum::{
+            extract::OriginalUri,
+            http::StatusCode,
+            routing::{get, post},
+            Json,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let archived_requests = Arc::new(AtomicUsize::new(0));
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let arch_ref = Arc::clone(&archived_requests);
+        let poll_ref = Arc::clone(&poll_count);
+        let now_ms = super::super::t3::unix_now() * 1000;
+
+        let router = axum::Router::new()
+            .route(
+                "/api/session/ses_live/prompt",
+                post(|| async { StatusCode::NO_CONTENT }),
+            )
+            .fallback(get(move |OriginalUri(uri): OriginalUri| {
+                let arch_ref = Arc::clone(&arch_ref);
+                let poll_ref = Arc::clone(&poll_ref);
+                async move {
+                    let path = uri.path();
+                    let query = uri.query().unwrap_or("");
+                    if path == "/api/session" && query.contains("archived=true") {
+                        arch_ref.fetch_add(1, Ordering::SeqCst);
+                        return Json(json!({
+                            "data": [{"id": "ses_arch_1", "projectID": "prj_1", "time": {"updated": now_ms, "archived": now_ms}}],
+                            "cursor": {"next": "older-page-cursor"}
+                        }));
+                    }
+                    if path == "/api/session" {
+                        let n = poll_ref.fetch_add(1, Ordering::SeqCst);
+                        if n >= 1 {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        return Json(json!({
+                            "data": [{"id": "ses_live", "projectID": "prj_1", "title": "Live", "time": {"updated": now_ms}}],
+                            "cursor": {"next": null}
+                        }));
+                    }
+                    Json(match path {
+                        "/api/session/active" => json!({"data": {}}),
+                        "/api/project" => json!([{"id": "prj_1", "name": "Skywatch", "canonical": "/workspace"}]),
+                        _ => json!({"data": []}),
+                    })
+                }
+            }));
+
+        let (url, server_task) = server(router).await;
+        let world = Arc::new(tokio::sync::Mutex::new(World::new()));
+        let (tx, rx) = mpsc::channel(8);
+        let (results, mut result_rx) = broadcast::channel(8);
+        let viewers: Arc<Viewers> = Arc::default();
+        let _viewer = viewers.join();
+        let adapter = tokio::spawn(run(Arc::clone(&world), rx, config(&url), results, viewers));
+
+        let id = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(a) = world
+                    .lock()
+                    .await
+                    .aircraft
+                    .iter()
+                    .find(|a| a.thread_id.as_deref() == Some("ses_live"))
+                {
+                    break a.id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            archived_requests.load(Ordering::SeqCst),
+            1,
+            "poll must fetch only the latest archived page, ignoring older cursors"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while poll_count.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tx.send(ClientFrame::Message {
+            aircraft_id: id,
+            text: "ping".into(),
+        })
+        .await
+        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_millis(500), result_rx.recv())
+            .await
+            .expect("command must not wait on in-flight OpenCode poll")
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], true);
+
+        adapter.abort();
+        server_task.abort();
     }
 }
