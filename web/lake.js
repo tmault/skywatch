@@ -157,8 +157,8 @@ export function makeLakeMaterial(time) {
         diffuseColor.rgb *= 1.0 + wind * 0.105 * lakeWaves;
       `)
       .replace('#include <opaque_fragment>', `
-        outgoingLight = mix(outgoingLight, landscape.rgb * 0.78,
-          visible * fresnel * lakeWaves * 0.9);
+        // Composite the reflected sky and terrain once, after direct lighting.
+        outgoingLight = mix(outgoingLight, lakeReflectedLight, fresnel * lakeWaves);
         #include <opaque_fragment>
       `)
       .replace('#include <normal_fragment_maps>',  `
@@ -192,7 +192,6 @@ export function makeLakeMaterial(time) {
         vec4 landscape = texture2D(lakePanorama, uv);
         float visible = landscape.a * (1.0 - smoothstep(rr * 0.8, rr, length(vLakePosition)));
         vec3 lakeReflectedLight = mix(sky, landscape.rgb * 0.78, visible);
-        totalEmissiveRadiance += lakeReflectedLight * fresnel * lakeWaves;
       `);
   };
   return {
