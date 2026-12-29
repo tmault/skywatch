@@ -794,17 +794,6 @@ button.tick-line.active {
 
 #theme-trigger { font: inherit; letter-spacing: inherit; color: inherit; background: transparent; border: 0; padding: 4px 0; cursor: pointer; }
 #theme-trigger:focus-visible, #theme-picker button:focus-visible, #theme-picker input:focus-visible { outline: 2px solid #91dbff; outline-offset: 4px; }
-#theme-picker { color: var(--text); background: #171e27; border: 1px solid #778799; border-radius: 16px; padding: 24px; width: min(390px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); }
-#theme-picker::backdrop { background: #07121b88; }
-#theme-picker h2 { margin: 0 0 8px; font-size: 24px; }
-#theme-picker p { color: #c4d0dd; line-height: 1.5; }
-#theme-picker fieldset { border: 0; padding: 0; margin: 20px 0; }
-#theme-picker legend { font-weight: 600; margin-bottom: 10px; }
-#theme-picker label { display: block; padding: 12px 8px; border-radius: 8px; cursor: pointer; }
-#theme-picker label:has(:checked) { background: #304459; }
-#theme-picker input { accent-color: #8bd7ff; margin-right: 8px; }
-#theme-picker label span { display: block; padding-left: 25px; color: #c4d0dd; font-size: 13px; margin-top: 5px; }
-.theme-done { background: #c8eaff; color: #152535; border: 0; border-radius: 8px; padding: 10px 20px; font: inherit; cursor: pointer; }
 #theme-trigger { pointer-events: auto; }
 
 /* Subscription fuel depot: keyboard entry and equivalent text for every tank. */
@@ -818,3 +807,120 @@ button.tick-line.active {
 #fuel-depot-panel h3 { margin-bottom: 5px; font-size: 16px; }
 #fuel-depot-panel article { border-top: 1px solid #688292; margin-top: 14px; overflow-wrap: anywhere; }
 #fuel-depot-panel button { color: #102936; background: #e3eff3; border: 0; border-radius: 4px; padding: 6px 12px; cursor: pointer; }
+
+/* Floating flight instruments */
+:root {
+  --panel-bg: rgb(9 24 38 / 90%);
+  --panel-bg-muted: rgb(11 31 48 / 88%);
+  --panel-border: rgb(202 235 255 / 22%);
+  --instrument-shadow: 0 6px 24px #00172f38, inset 0 1px #ffffff12;
+  --mono: ui-monospace, "Liberation Mono", monospace;
+}
+#hud { padding: 16px 18px 8px; gap: 8px; }
+#hud-body { padding: 4px 18px 18px; }
+#hud h1, #hud-status, #hud-count, #hud-urgent, #hud-follow,
+#hud-right-meta #fuel-depot-button, #camera-tools, #attention-stack,
+#radio-panel, #activity-toggle, #ticker, #event-banner {
+  background: var(--panel-bg);
+  box-shadow: var(--instrument-shadow);
+  border: 1px solid var(--panel-border);
+  border-radius: 13px;
+  backdrop-filter: blur(16px);
+  text-shadow: none;
+}
+#hud h1 { padding: 5px 13px 5px 5px; gap: 11px; }
+#hud h1::before {
+  width: 32px; height: 32px; outline: none; border-radius: 8px;
+  background-size: 5px 18px, 18px 5px, auto;
+  background-color: #ed382c;
+}
+#theme-trigger::after {
+  content: ""; display: inline-block; width: 6px; height: 6px;
+  border: solid #a8c5d6; border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-3px) rotate(45deg); margin-left: 12px;
+}
+#theme-trigger:hover::after { border-color: white; }
+#hud-status, #hud-count, #hud-urgent, #hud-follow, #hud-right-meta #fuel-depot-button {
+  padding: 9px 13px; font-weight: 600; border-radius: 10px;
+}
+#hud-status { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .07em; }
+#hud-status::before {
+  content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+  background: #64efbf; box-shadow: 0 0 9px #64efbf99; margin-right: 9px;
+}
+#hud-status.error::before { background: #ff786e; box-shadow: none; }
+#hud-urgent { background: #b82520; }
+#hud-count:empty { display: none; }
+#hud-count { font-variant-numeric: tabular-nums; color: #e4f3ff; }
+#attention-stack, #radio-panel { border-radius: 16px; }
+.attention-header { padding: 10px 14px; background: #acd9ff0c; }
+.attention-heading, #activity-toggle { font: 700 11px var(--sans); text-transform: uppercase; letter-spacing: .13em; }
+.attention-count { border-radius: 6px; }
+#attention-toggle { border-radius: 6px; }
+#attention-list { padding: 0; gap: 0; }
+.alert-card, .tick-line {
+  flex-shrink: 0; border: 0; border-radius: 0; background: transparent;
+  padding: 11px 15px; box-shadow: none; text-shadow: none;
+}
+.alert-card + .alert-card, .tick-line + .tick-line,
+#ticker-refuel:not([hidden]) + #ticker-lines:not(:empty) { border-top: 1px solid #b9dfff24; }
+.alert-badge, .tick-tag { font-size: 10px; letter-spacing: .09em; border-radius: 5px; padding: 3px 6px; }
+.alert-badge.severity-danger { background: #ff6b6226; color: #ff998f; }
+.alert-badge.severity-warn { background: #ffbf3224; color: #ffda80; }
+.alert-age, .tick-age, .attention-hint { font: 11px var(--mono); color: #adc2d2; }
+.alert-callsign, .tick-callsign { font: bold 12px var(--mono); }
+.alert-reason, .tick-reason { color: #bdcedc; font-size: 12px; }
+#hud-left { width: 390px; gap: 6px; }
+#activity-toggle {
+  pointer-events: auto; cursor: pointer; align-self: flex-start; color: white;
+  display: flex; align-items: center; gap: 9px; padding: 8px 13px;
+}
+#activity-toggle svg { color: #80e2ff; }
+#activity-toggle::after { content: "−"; font: 16px var(--mono); }
+#activity-toggle[aria-expanded=false]::after { content: "+"; }
+#ticker[hidden], #hud-left:not(:has(.tick-line)) { display: none; }
+#hud-right { margin-left: auto; }
+#ticker { overflow-y: auto; pointer-events: auto; gap: 0; max-height: min(34vh, 290px); }
+#ticker-refuel, #ticker-lines { gap: 0; }
+.tick-line, .tick-line.refuel-card { padding: 9px 13px; background: transparent; }
+button.tick-line .tick-callsign { text-decoration: none; }
+button.tick-line:hover, .alert-card:hover, #activity-toggle:hover, #camera-tools button:hover { background: #28485e; }
+#camera-tools {
+  position: absolute; bottom: 18px; right: 18px; display: flex;
+  pointer-events: auto; padding: 3px; align-items: center;
+}
+#camera-tools button {
+  background: transparent; color: white; cursor: pointer; border: 0; border-radius: 9px;
+  display: grid; place-items: center; width: 42px; height: 42px; font-size: 22px; padding: 0;
+}
+#camera-tools button + button { border-left: 1px solid #ffffff20; }
+.radio-open #camera-tools { display: none; }
+#radio-text, #radio-send, #radio-actions button { border-radius: 8px; }
+@media (max-width: 720px) {
+  #hud { padding: 9px; gap: 6px; }
+  #hud-body { padding: 0 9px 9px; }
+  #hud h1::before { width: 25px; height: 25px; }
+  #hud-status, #hud-count, #hud-urgent, #hud-follow { font-size: 11px; padding: 7px 9px; }
+  #hud-left { overflow: visible; position: relative; max-height: 30%; }
+  #hud-right { margin: 0; }
+  #camera-tools { position: relative; order: 3; bottom: auto; right: auto; align-self: flex-end; }
+  #hud-left:has(.tick-line) + #camera-tools { position: absolute; bottom: 9px; right: 9px; }
+  #hud-left:has(.tick-line) { flex-direction: column-reverse; justify-content: flex-start; }
+  #camera-tools button { height: 32px; width: 36px; }
+  #camera-tools svg { width: 30px; height: 30px; }
+  #activity-toggle { height: 40px; }
+  #ticker { max-height: 20vh; }
+  #attention-stack { max-height: min(30vh, 224px); }
+}
+#hud-status.connecting::before { background: var(--amber); box-shadow: none; }
+#app::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 50% 46%, transparent 48%, rgb(4 29 55 / 19%) 100%);
+}
+@media (max-width: 365px) {
+  #camera-tools button { width: 32px; }
+  #activity-toggle { padding-inline: 8px; letter-spacing: .05em; }
+}

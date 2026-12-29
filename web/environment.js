@@ -1,5 +1,6 @@
 import * as THREE from './vendor/three.module.js';
-import { buildAlpineIsland, buildAlpineBackdrop, makeLakeMaterial, buildWinterCountryside } from './alpine.js';
+import { buildAlpineIsland, buildAlpineBackdrop, buildWinterCountryside } from './alpine.js';
+import { makeLakeMaterial } from './lake.js';
 
 export const THEME_PALETTES = Object.freeze({
   alpine: { sky: 0xb9d9ef, fog: 0xc9e0ee, ground: 0x3f5a34, sun: 0xfff0d8, water: 0x1f6f8c },
@@ -25,7 +26,10 @@ export function disposeScenery(root) {
 
 export function createEnvironment({ scene, sun, hemisphere, state }) {
   const islands = new Set();
-  const surface = new THREE.Mesh(new THREE.CircleGeometry(1300, 96), makeLakeMaterial());
+  const lakeTime = { value: 0 };
+  const lake = makeLakeMaterial(lakeTime);
+  // Extend beyond the fog so low follow cameras never see the lake's rim.
+  const surface = new THREE.Mesh(new THREE.CircleGeometry(4400, 96), lake.material);
   surface.rotation.x = -Math.PI / 2;
   surface.receiveShadow = true;
   scene.add(surface);
@@ -36,7 +40,7 @@ export function createEnvironment({ scene, sun, hemisphere, state }) {
     entry.root = new THREE.Group();
     entry.root.userData.keepSeparate = true; // rebuilt on theme change
     entry.parent.add(entry.root);
-    entry.terrain = buildAlpineIsland(entry.root, { ...entry.spec, theme });
+    entry.terrain = buildAlpineIsland(entry.root, { ...entry.spec, theme }, lakeTime);
   }
   const unsubscribe = state.subscribe(theme => {
     const palette = THEME_PALETTES[theme];
@@ -45,9 +49,7 @@ export function createEnvironment({ scene, sun, hemisphere, state }) {
     scene.fog.color.setHex(palette.fog);
     sun.color.setHex(palette.sun);
     hemisphere.groundColor.setHex(palette.ground);
-    surface.material.color.setHex(palette.water);
-    surface.material.normalScale.setScalar(theme === 'winter' ? 0 : 0.26);
-    surface.material.roughness = theme === 'winter' ? 1 : 0.3;
+    lake.setTheme(theme, palette);
     if (countryside) disposeScenery(countryside);
     countryside = new THREE.Group();
     countryside.userData.staticShadow = true;
@@ -55,11 +57,13 @@ export function createEnvironment({ scene, sun, hemisphere, state }) {
     if (theme === 'winter') buildWinterCountryside(countryside);
     if (backdrop) disposeScenery(backdrop);
     backdrop = buildAlpineBackdrop(scene, 620, 1500, theme);
+    lake.setBackdrop(backdrop, palette);
     for (const entry of islands) dress(entry, theme);
     document.documentElement.dataset.theme = theme;
     window.dispatchEvent(new CustomEvent('skywatch-theme-change', { detail: { theme } }));
   });
   return {
+    updateLake(now) { lakeTime.value = now; },
     island(parent, spec) {
       const entry = { parent, spec };
       islands.add(entry); dress(entry, state.theme);

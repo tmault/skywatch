@@ -5,16 +5,101 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Skywatch — Airspace Demo</title>
   <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/scenery.css" />
 </head>
 <body>
   <dialog id="theme-picker" aria-labelledby="theme-heading" aria-describedby="theme-description">
     <form method="dialog">
-      <h2 id="theme-heading">Environment</h2>
-      <p id="theme-description">Choose your scenery. Saved in this browser.</p>
-      <fieldset><legend>Theme</legend>
-        <label><input type="radio" name="theme" value="alpine"> Alpine <span>Swiss lakes &amp; mountain meadows</span></label>
-        <label><input type="radio" name="theme" value="tropical"> Tropical <span>Palms, sand &amp; turquoise water</span></label>
-        <label><input type="radio" name="theme" value="winter"> Swiss winter <span>Snowy fields, firs &amp; chalets</span></label>
+      <h2 id="theme-heading">Scenery</h2>
+      <p id="theme-description">Your selection is saved in this browser.</p>
+      <fieldset class="scenery-grid" aria-label="Scenery">
+        <label class="scenery-option">
+          <input type="radio" name="theme" value="alpine" aria-labelledby="scenery-alpine" aria-describedby="scenery-alpine-detail">
+          <svg class="scenery-preview" viewBox="0 0 240 150" aria-hidden="true">
+            <defs>
+              <linearGradient id="scenery-alpine-sky" x2="0" y2="1">
+                <stop stop-color="#5799b8"/><stop offset="1" stop-color="#f3dbc1"/>
+              </linearGradient>
+              <linearGradient id="scenery-alpine-water" x2="0" y2="1">
+                <stop stop-color="#5ca6ad"/><stop offset="1" stop-color="#1b596e"/>
+              </linearGradient>
+            </defs>
+            <path fill="url(#scenery-alpine-sky)" d="M0 0h240v150H0z"/>
+            <circle cx="186" cy="38" r="19" fill="#ffe1aa"/>
+            <path d="m0 89 49-48 21 20 39-41 65 66 24-25 42 27v26H0Z" fill="#476c82"/>
+            <path d="m65 67 44-47 65 66-39-26-13-5-5-13-8 8-13-1-12 15Z" fill="#e7ece3"/>
+            <path d="m0 93 46-36 19 12-27-12L0 80Zm181-15 17-17 19 14-18-7Z" fill="#a1b8b8"/>
+            <path d="M0 97h240v53H0Z" fill="url(#scenery-alpine-water)"/>
+            <path d="m0 97 38-19 40 7 28 16 37 5-10 12-46 8-48-4L0 132Z" fill="#415b3d" stroke="#b6cb8a" stroke-width="2"/>
+            <path d="m0 96 38-18 40 7 28 16-29 14-51-4L0 117Z" fill="#89a557"/>
+            <path d="m28 95 52 4 15 6-51-2Z" fill="#293a44" stroke="#b1c1b0"/>
+            <path d="m42 100 10 1m6 0 10 1m6 0 8 1m78 14h22m-5 11h35m-92 12h25m49-33h17" stroke="#ceeee5" stroke-width="1" opacity=".7"/>
+            <path d="m8 99 7-17 6 17zm7 7 8-20 8 20zm46-13 5-13 5 13zm8-1 4-11 5 12z" fill="#254b45"/>
+            <path d="m5 145 7-12 3 4 8-14 6 15 7-5 5 11Z" fill="#244344"/>
+          </svg>
+          <span class="scenery-caption">
+            <strong id="scenery-alpine">Alpine</strong>
+            <span id="scenery-alpine-detail">Swiss lakes and meadows</span>
+          </span>
+        </label>
+        <label class="scenery-option">
+          <input type="radio" name="theme" value="tropical" aria-labelledby="scenery-tropical" aria-describedby="scenery-tropical-detail">
+          <svg class="scenery-preview" viewBox="0 0 240 150" aria-hidden="true">
+            <defs>
+              <linearGradient id="scenery-tropical-sky" x2="0" y2="1">
+                <stop stop-color="#4bb3ba"/><stop offset="1" stop-color="#ffd0a8"/>
+              </linearGradient>
+              <linearGradient id="scenery-tropical-water" x2="0" y2="1">
+                <stop stop-color="#3fafaa"/><stop offset="1" stop-color="#126277"/>
+              </linearGradient>
+            </defs>
+            <path fill="url(#scenery-tropical-sky)" d="M0 0h240v150H0z"/>
+            <circle cx="176" cy="58" r="26" fill="#ffe3ab"/>
+            <path d="M0 86h240v64H0Z" fill="url(#scenery-tropical-water)"/>
+            <path d="m0 88 15-9 14-9 18 8 8 10zm182 0 21-10 14 3 23-6v13Z" fill="#4b8189"/>
+            <path d="m15 113 15-11 42 1 34-10 51 5 33 9 14 10-23 10-45 5-45-5-47 2Z" fill="#93ded0"/>
+            <path d="m24 113 15-7 33 2 33-10 50 4 24 8 12 7-27 10-31 1-43-6-42 3Z" fill="#f1d69d"/>
+            <path d="m39 114 32-3 35-10 37 4 19 7-28 6-41-2-46 4Z" fill="#67a06e"/>
+            <path d="m77 111 52-7 11 4-54 8Z" fill="#3a5553" stroke="#e6e2bd"/>
+            <path d="m87 113 10-1m6-1 10-1m6-1 9-1m74 15h17m-52 18h28M9 134h29m101-43h23" fill="none" stroke="#d7f5e0" opacity=".65"/>
+            <path d="M50 113c0-10 4-22 12-29m89 32c3-8 3-16 0-22m13 25c3-7 6-10 10-12" fill="none" stroke="#554b35" stroke-width="2"/>
+            <path d="M62 85q-15-7-22 3 10-4 21-1-13 2-16 11 9-7 18-11 2-8 17-12-15-4-18 8-4-12-15-12 9 5 15 14Zm89 9q-10-7-19-1l18 3q-9 3-9 8l12-8 11 7q-2-7-11-9 6-6 15-6-12-3-17 6Zm23 13q-3-6-10-6l9 8 13-2q-3-4-12 0Z" fill="#23645a"/>
+          </svg>
+          <span class="scenery-caption">
+            <strong id="scenery-tropical">Tropical</strong>
+            <span id="scenery-tropical-detail">Palms and turquoise water</span>
+          </span>
+        </label>
+        <label class="scenery-option">
+          <input type="radio" name="theme" value="winter" aria-labelledby="scenery-winter" aria-describedby="scenery-winter-detail">
+          <svg class="scenery-preview" viewBox="0 0 240 150" aria-hidden="true">
+            <defs>
+              <linearGradient id="scenery-winter-sky" x2="0" y2="1">
+                <stop stop-color="#637f9d"/><stop offset="1" stop-color="#eacbd2"/>
+              </linearGradient>
+              <linearGradient id="scenery-winter-water" x2="0" y2="1">
+                <stop stop-color="#8babbc"/><stop offset="1" stop-color="#476e87"/>
+              </linearGradient>
+            </defs>
+            <path fill="url(#scenery-winter-sky)" d="M0 0h240v150H0z"/>
+            <circle cx="53" cy="41" r="15" fill="#fce4ca"/>
+            <path d="m0 102 27-34 16 6 34-21 22 21 48-53 26 28 15 1 52 48v13H0Z" fill="#748ca1"/>
+            <path d="m98 75 49-54 26 28 15 1 52 48-56-34-14 3-10-15-15 4-5-13-12 16zm-78 2 7-9 16 6 34-21 11 11-16-3-28 18-18-5Z" fill="#f1eff0"/>
+            <path d="M0 98h240v52H0Z" fill="url(#scenery-winter-water)"/>
+            <path d="m0 126 25-8 51-6 57-21 46 7 34 16 27-3v39H0Z" fill="#bccbd5"/>
+            <path d="m0 132 38-10 43-6 56-22 40 6 34 17 29-2v18l-66-9-30 4-22-5-50 8-37-3L0 141Z" fill="#eff0ee"/>
+            <path d="m88 120 52-16 16 2-52 18Z" fill="#46586b" stroke="#9caebf"/>
+            <path d="m102 120 9-3m6-2 8-3m6-2 8-3M6 108h19m11-5h27m-27 11h10" stroke="#e2edf0" opacity=".8"/>
+            <path d="m29 129 8-19 8 19zm18-2 7-16 6 16zm143-7 7-19 8 19zm17 7 10-23 9 23zm14 2 6-16 8 16z" fill="#2c555e"/>
+            <path d="m76 127 9-6 8 5v8H76Z" fill="#624b46"/>
+            <path d="m73 128 12-9 11 7-2 2-9-5-10 7Z" fill="#fff9ef"/>
+            <path d="M80 129h4v3h-4zm8-1h3v3h-3z" fill="#f9c580"/>
+          </svg>
+          <span class="scenery-caption">
+            <strong id="scenery-winter">Swiss winter</strong>
+            <span id="scenery-winter-detail">Snow, firs and chalets</span>
+          </span>
+        </label>
       </fieldset>
       <button class="theme-done" type="submit">Done</button>
     </form>
@@ -25,7 +110,7 @@
     <div id="hud-layer">
       <header id="hud">
         <h1><button id="theme-trigger" type="button" aria-haspopup="dialog" aria-controls="theme-picker" aria-label="Skywatch environment theme">SKYWATCH</button></h1>
-        <span id="hud-status">connecting…</span>
+        <span id="hud-status" class="connecting" role="status">connecting…</span>
         <button id="hud-follow" hidden title="Exit follow camera (Esc) · Arrows orbit · +/− zoom"></button>
         <div id="hud-right-meta">
           <button id="hud-urgent" type="button" hidden title="Focus alerts needing attention (press N to jump to next)">
@@ -49,12 +134,24 @@
         </button>
 
         <div id="hud-left">
+          <button id="activity-toggle" aria-expanded="true" aria-controls="ticker"><svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M1 10h4l3-7 4 14 3-7h4"/></svg>Flight activity</button>
           <div id="ticker" aria-label="Airspace activity">
             <div id="ticker-refuel" hidden></div>
             <div id="ticker-lines"></div>
           </div>
         </div>
 
+        <div id="camera-tools" role="group" aria-label="Camera controls">
+          <button id="overview" title="Return to overview (Home)" aria-label="Return to overview">
+            <svg viewBox="-20 -20 40 40" width="36" height="36" aria-hidden="true">
+              <circle r="17" stroke="currentColor" stroke-opacity=".65" stroke-width="2" stroke-dasharray="1 3.45" fill="none"/>
+              <path fill="#ff5548" d="M0-14 6 3 0 0-6 3Z"/><path fill="#f4fbff" d="M0 14 6 3 0 0-6 3Z"/>
+            </svg>
+          </button>
+          <button id="scenic-view" title="Scenic view" aria-label="Scenic view"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M2 19 11 4l5 9 2-3 5 9Z M7 11l3 1 2-2 2 1"/><circle cx="19" cy="5" r="2"/></svg></button>
+          <button id="zoom-in" title="Zoom in (+)" aria-label="Zoom in">+</button>
+          <button id="zoom-out" title="Zoom out (−)" aria-label="Zoom out">−</button>
+        </div>
         <div id="hud-right">
           <section id="attention-stack" hidden aria-label="Needs your attention">
             <div class="attention-header">
