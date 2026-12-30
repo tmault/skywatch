@@ -9,6 +9,44 @@ import * as THREE from './vendor/three.module.js';
 
 const STATIC_LAYER = 1;
 
+const POSE_EPS = 1e-4;
+
+/**
+ * Keep stationary ground aircraft (`parked` or settled `ready`) in the cached
+ * static shadow map so idle gates and taxiway queues do not re-render into the
+ * shadow map every frame. Returns true when staticShadow membership flipped.
+ */
+export function syncAircraftStaticShadow(entry, gearSettled) {
+  const pos = entry.group.position;
+  const rot = entry.group.rotation;
+  const prev = entry.shadowPose;
+  const poseUnchanged = Boolean(prev)
+    && Math.abs(pos.x - prev[0]) < POSE_EPS
+    && Math.abs(pos.y - prev[1]) < POSE_EPS
+    && Math.abs(pos.z - prev[2]) < POSE_EPS
+    && Math.abs(rot.x - prev[3]) < POSE_EPS
+    && Math.abs(rot.y - prev[4]) < POSE_EPS
+    && Math.abs(rot.z - prev[5]) < POSE_EPS;
+  if (!prev) {
+    entry.shadowPose = [pos.x, pos.y, pos.z, rot.x, rot.y, rot.z];
+  } else {
+    prev[0] = pos.x;
+    prev[1] = pos.y;
+    prev[2] = pos.z;
+    prev[3] = rot.x;
+    prev[4] = rot.y;
+    prev[5] = rot.z;
+  }
+  // Parked/ready aircraft carry their nominal cruise `speed` in snapshots even
+  // while motionless, so rely on state, settled gear, and actual pose stability.
+  const eligible = (entry.state === 'parked' || entry.state === 'ready')
+    && gearSettled
+    && poseUnchanged;
+  if (Boolean(entry.group.userData.staticShadow) === eligible) return false;
+  entry.group.userData.staticShadow = eligible;
+  return true;
+}
+
 export function cacheStaticShadows(renderer, light) {
   // Copying depth needs WebGL 2; without it three.js redraws every shadow as usual.
   if (!renderer.capabilities.isWebGL2) return { invalidate() {} };
