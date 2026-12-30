@@ -86,6 +86,10 @@ export function createAirframe(build, model) {
 
   const gear = group.getObjectByName('gear');
   if (gear) {
+    // Template batching marked gear parts dynamic so they stayed separate from the
+    // fuselage. On live instances, gear is cached with the airframe once the plane
+    // settles stationary on the ground (propellers still remain dynamic).
+    gear.traverse((o) => { delete o.userData.dynamic; });
     const twin = (o) => copies.get(o);
     bindGear(gear, {
       joints: rig.joints.map((j) => ({ ...j, hinge: twin(j.hinge) })),

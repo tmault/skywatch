@@ -27,7 +27,7 @@ import { productionRoute, routeRibbons, dedupePolylines } from './ground-route.j
 import { batchStatic } from './batch.js';
 import { keepConnected } from './connection.js';
 import { createAirframe } from './airframe.js';
-import { cacheStaticShadows } from './shadow-cache.js';
+import { cacheStaticShadows, syncAircraftStaticShadow } from './shadow-cache.js';
 import { createWorldFeed } from './world-patch.js';
 import { createThemeState } from './theme-state.js';
 import { createEnvironment } from './environment.js';
@@ -1825,6 +1825,7 @@ function setDimmed(entry, dimmed) {
 function disposeMesh(id) {
   const entry = meshes.get(id);
   if (!entry) return;
+  if (entry.group.userData.staticShadow) staticShadows.invalidate();
   if (entry.landingLights) {
     entry.landingLights.dispose();
   }
@@ -2241,14 +2242,15 @@ function applySnapshot(snapshot) {
   }
 
   const airportCount = (snapshot.airports || []).length;
-  countEl.textContent = aircraft.length === 0
+  let countText = aircraft.length === 0
     ? `${airportCount} airports · airspace empty`
     : `${airportCount} airports · ${aircraft.length} aircraft`;
 
-  if (snapshot.omitted_threads) countEl.textContent += ` · ${snapshot.omitted_threads} threads outside display capacity`;
+  if (snapshot.omitted_threads) countText += ` · ${snapshot.omitted_threads} threads outside display capacity`;
   if (snapshot.omitted_jobs) {
-    countEl.textContent += ` · ${snapshot.omitted_jobs} more scheduled job${snapshot.omitted_jobs === 1 ? '' : 's'}`;
+    countText += ` · ${snapshot.omitted_jobs} more scheduled job${snapshot.omitted_jobs === 1 ? '' : 's'}`;
   }
+  if (countEl.textContent !== countText) countEl.textContent = countText;
 
   const selectedId = selectedAircraftId();
   if (selectedId !== null) {
@@ -2586,6 +2588,10 @@ const clock = new THREE.Clock();
 let lastSnapshotAt = 0;
 
 const _labelView = new THREE.Vector3();
+const _approaching = new Set();
+const _followDelta = new THREE.Vector3();
+const _followDesired = new THREE.Vector3();
+let lastCompassAngle = NaN;
 const titleRects = [];
 const placedTitles = [];
 
@@ -2772,13 +2778,17 @@ function animate() {
     }
 
     // Retract landing gear while en route or climbing away after takeoff.
+    let gearSettled = true;
     if (entry.gear) {
       const target = gearTarget(entry.state, alt);
       if (entry.gearProgress !== target) {
         entry.gearProgress = advanceGear(entry.gearProgress, target, dt);
         entry.gear.userData.setProgress(easeGear(entry.gearProgress));
       }
+      gearSettled = entry.gearProgress === target;
     }
+
+    if (syncAircraftStaticShadow(entry, gearSettled)) staticShadows.invalidate();
 
     for (const flame of entry.afterburners) {
       flame.visible = entry.state !== 'parked' && entry.state !== 'landed';
@@ -2812,7 +2822,7 @@ function animate() {
       const compact = !isAlertHovered && followId !== id
         && (small || followId !== null || entry.labelBaseScale.x < 175 * localPixel);
       const map = compact ? entry.titleMap : entry.detailMap;
-      entry.label.material.map = map;
+      if (entry.label.material.map !== map) entry.label.material.map = map;
       const height = compact
         ? (small ? 17 : 21) * localPixel
         : THREE.MathUtils.clamp(entry.labelBaseScale.y, 35 * localPixel, 48 * localPixel);
@@ -2822,15 +2832,15 @@ function animate() {
 
   updateRefuelPipes(now);
 
-  const approaching = new Set();
+  _approaching.clear();
   for (const a of currentSnapshot.values()) {
     if (a.state === 'landing') {
       const rwy = runwayEventsForAircraft(a);
-      approaching.add(rwy);
+      _approaching.add(rwy);
     }
   }
   for (const ap of airportGroups.values()) {
-    const approachActive = ap.runwayEvents ? approaching.has(ap.runwayEvents) : false;
+    const approachActive = ap.runwayEvents ? _approaching.has(ap.runwayEvents) : false;
     const busy = ap.runwayEvents
       ? ap.runwayEvents.update(dt, now, { approachActive })
       : 0;
@@ -2862,20 +2872,22 @@ function animate() {
     } else if (entry) {
       const pos = entry.group.position;
       if (followLastPos) {
-        const move = pos.clone().sub(followLastPos);
+        _followDelta.copy(pos).sub(followLastPos);
         // Carry camera + target along with the aircraft (including map wraps).
-        camera.position.add(move);
-        controls.target.add(move);
+        camera.position.add(_followDelta);
+        controls.target.add(_followDelta);
+        followLastPos.copy(pos);
+      } else {
+        followLastPos = pos.clone();
       }
-      followLastPos = pos.clone();
 
       const camK = 1 - Math.exp(-5.5 * dt);
       controls.target.lerp(pos, camK);
 
       if (followSwoop) {
-        const desiredCam = pos.clone().add(chaseOffsetFor(entry));
-        camera.position.lerp(desiredCam, camK);
-        if (camera.position.distanceTo(desiredCam) < 1.5 && controls.target.distanceTo(pos) < 0.8) {
+        _followDesired.copy(pos).add(chaseOffsetFor(entry));
+        camera.position.lerp(_followDesired, camK);
+        if (camera.position.distanceTo(_followDesired) < 1.5 && controls.target.distanceTo(pos) < 0.8) {
           followSwoop = false;
         }
       }
@@ -2899,7 +2911,11 @@ function animate() {
 
   applyKeyboardCamera(dt);
   controls.update();
-  compass.style.transform = `rotate(${controls.getAzimuthalAngle()}rad)`;
+  const azimuth = controls.getAzimuthalAngle();
+  if (azimuth !== lastCompassAngle) {
+    lastCompassAngle = azimuth;
+    compass.style.transform = `rotate(${azimuth}rad)`;
+  }
   spaceTaskTitles();
   renderer.render(scene, camera);
 }

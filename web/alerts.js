@@ -463,7 +463,8 @@ export function createAlertManager({
     // Update urgent stack container & header badge.
     const count = nextUrgent.length;
     if (stackEl) stackEl.hidden = count === 0;
-    if (stackCountEl) stackCountEl.textContent = String(count);
+    const countText = String(count);
+    if (stackCountEl && stackCountEl.textContent !== countText) stackCountEl.textContent = countText;
     if (badgeBtnEl && badgeTextEl) {
       badgeBtnEl.hidden = count === 0;
       const text = count === 1 ? '1 needs you' : `${count} need you`;
